@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Excel転記ツール</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main class="page-shell">
+    <header class="hero">
+        <div class="hero-row">
+            <div>
+                <h1>Excel転記ツール</h1>
+                <p class="hero-lead">資料情報のAI抽出を補助し、抽出した内容をExcelテンプレートへ転記します</p>
+            </div>
+            <div class="hero-actions">
+                <span id="signedInUserLabel" class="signed-in-label"></span>
+                <a id="openUsageSummary" class="btn btn-ghost btn-settings" href="#">部門別の利用状況</a>
+                <button id="signOutButton" class="btn btn-ghost btn-settings hidden" type="button">サインアウト</button>
+                <button id="openSettings" class="btn btn-ghost btn-settings" type="button" aria-haspopup="dialog" aria-controls="settingsModal">⚙️ 設定</button>
+            </div>
+        </div>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+            <section class="messages" aria-live="polite">
+                {% for category, message in messages %}
+                    <p class="message {{ category }}">{{ message }}</p>
+                {% endfor %}
+            </section>
+        {% endif %}
+    {% endwith %}
+
+    <form action="{{ url_for('transfer') }}" method="post" enctype="multipart/form-data" class="transfer-form">
+        <section class="panel field-panel" id="config-section">
+            <button class="section-header" type="button" data-target="config-section-body" aria-expanded="false">
+                <span class="section-header-chevron" aria-hidden="true">▸</span>
+                <span class="section-header-title">1. 抽出定義の編集</span>
+                <span class="section-header-status" id="configSectionStatus">未選択</span>
+            </button>
+            <div class="section-body hidden" id="config-section-body">
+                <p class="section-intro">添付資料から転記項目を抽出するための手がかりを設定します。</p>
+                <div class="template-select-layout">
+                    <div class="template-select-col">
+                        <h3>ファイルから選択</h3>
+                        <label class="file-picker" for="configFile" aria-label="抽出定義JSON">
+                            <input id="configFile" type="file" accept=".json">
+                        </label>
+                        <p class="field-note">この定義をブラウザ保存する（任意）</p>
+                        <div class="template-save-row">
+                            <input id="configSlot" type="text" placeholder="保存名（例：標準定義）">
+                            <button id="saveConfig" class="btn btn-secondary" type="button">保存</button>
+                        </div>
+                        <p id="configSaveStatus" class="field-note" role="status" aria-live="polite"></p>
+                    </div>
+                    <div class="template-select-col">
+                        <h3>ブラウザ保存データから選択</h3>
+                        <div id="configSavedList" class="saved-list saved-list-bordered" aria-live="polite"></div>
+                    </div>
+                </div>
+                <div class="saved-block">
+                    <h3>抽出定義の編集</h3>
+                    <div class="editor-tabs">
+                        <button id="tabSingle" class="tab-btn is-active" type="button">single_fields</button>
+                        <button id="tabArray" class="tab-btn" type="button">array_fields</button>
+                    </div>
+                    <div id="paneSingle" class="editor-pane">
+                        <div class="editor-pane-head"><strong>single_fields (<span id="singleCount">0</span>件)</strong></div>
+                        <table class="editor-table"><thead><tr><th>項目名</th><th>抽出プロンプト</th><th>操作</th><th aria-label="並べ替え"></th></tr></thead><tbody id="singleBody"></tbody></table>
+                        <button class="btn btn-ghost add-row add-row-bottom" data-type="single" type="button">項目追加</button>
+                    </div>
+                    <div id="paneArray" class="editor-pane hidden">
+                        <div class="editor-pane-head"><strong>array_fields (<span id="arrayCount">0</span>件)</strong></div>
+                        <table class="editor-table"><thead><tr><th>項目名</th><th>抽出プロンプト</th><th>操作</th><th aria-label="並べ替え"></th></tr></thead><tbody id="arrayBody"></tbody></table>
+                        <button class="btn btn-ghost add-row add-row-bottom" data-type="array" type="button">項目追加</button>
+                    </div>
+                    <div class="config-download-row">
+                        <button id="downloadConfig" class="btn btn-secondary" type="button">JSONをダウンロード</button>
+                    </div>
+                </div>
+                <input id="config_json" name="config_json" type="hidden">
+                <div class="section-close-row">
+                    <button class="btn btn-ghost section-close" type="button" data-target="config-section-body">▲ このセクションを閉じる</button>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel field-panel" id="prompt-section">
+            <button class="section-header" type="button" data-target="prompt-section-body" aria-expanded="false">
+                <span class="section-header-chevron" aria-hidden="true">▸</span>
+                <span class="section-header-title">2. AI抽出補助</span>
+                <span class="section-header-status" id="promptSectionStatus">未実施</span>
+            </button>
+            <div class="section-body hidden" id="prompt-section-body">
+                <p class="section-intro">汎用のAIチャットでの抽出処理を行うための、プロンプト取得と回答コピー欄です。</p>
+                <div class="prompt-json-layout">
+                    <div class="ai-side-panel">
+                        <h3>AIチャットへ送る質問文</h3>
+                        <textarea id="promptPreview" rows="6" readonly placeholder="抽出定義を編集すると、ここに質問文が入ります。"></textarea>
+                        <p class="modal-help">この質問文を汎用のAIチャットに転記元資料の貼付ファイルとともに貼り付け、実行してください。</p>
+                        <div class="prompt-actions">
+                            <button id="copyPrompt" class="btn btn-secondary" type="button">プロンプトをコピー</button>
+                            <span class="link-label">リンク：</span>
+                            <a class="btn btn-link" href="https://smarteditor-ce11004zz.megcloud.melco.co.jp/" target="_blank" rel="noopener noreferrer">スマートエディタ Plus(β)</a>
+                            <a class="btn btn-link" href="https://mallie-bw12002ze.megcloud.melco.co.jp/" target="_blank" rel="noopener noreferrer">Mallié</a>
+                        </div>
+                    </div>
+                    <div class="ai-side-panel">
+                        <h3>AI回答入力欄</h3>
+                        <textarea id="ai_json" name="ai_json" rows="6" required></textarea>
+                        <p class="modal-help">AIチャットの回答JSONを貼り付けてください。```json ... ```形式も利用できます。貼り付けたら保存を押してください。</p>
+                        <div class="answer-save-row">
+                            <button id="saveAiAnswer" class="btn btn-secondary" type="button">AI回答を保存</button>
+                            <button id="clearAiAnswer" class="btn btn-ghost" type="button">クリア</button>
+                            <span id="answerSaveStatus" class="field-note" aria-live="polite"></span>
+                        </div>
+                    </div>
+                </div>
+                <div class="section-close-row">
+                    <button class="btn btn-ghost section-close" type="button" data-target="prompt-section-body">▲ このセクションを閉じる</button>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel field-panel" id="result-section">
+            <button class="section-header" type="button" data-target="result-section-body" aria-expanded="false">
+                <span class="section-header-chevron" aria-hidden="true">▸</span>
+                <span class="section-header-title">3. 抽出結果の手修正</span>
+            </button>
+            <div class="section-body hidden" id="result-section-body">
+                <p class="section-intro">誤字の修正ができるほか、文字の枠線を掴んで正しい項目へ移動できます。</p>
+                <div class="result-preview">
+                    <table class="result-table">
+                        <thead><tr><th>抽出項目</th><th>種別</th><th>内容</th></tr></thead>
+                        <tbody id="resultTableBody"><tr><td colspan="3" class="log-empty">AI回答JSONを貼り付けると表示されます。</td></tr></tbody>
+                    </table>
+                </div>
+                <div class="section-close-row">
+                    <button class="btn btn-ghost section-close" type="button" data-target="result-section-body">▲ このセクションを閉じる</button>
+                </div>
+            </div>
+        </section>
+
+        <p class="section-lead-in">Excel転記を実行する場合は以下へ進む</p>
+        <section class="panel transfer-panel" id="transfer-section">
+            <button class="section-header" type="button" data-target="transfer-section-body" aria-expanded="false">
+                <span class="section-header-chevron" aria-hidden="true">▸</span>
+                <span class="section-header-title">4. Excel転記</span>
+                <span class="section-header-status" id="transferSectionStatus">未実施</span>
+            </button>
+            <div class="section-body hidden" id="transfer-section-body">
+                <div class="template-select-block">
+                    <h3>Excelテンプレートの選択 <span id="templateSectionStatus" class="section-header-status">未選択</span></h3>
+                    <p class="section-intro">セル名を埋め込んだテンプレートファイルを選択してください。</p>
+                    <div class="template-select-layout">
+                        <div class="template-select-col">
+                            <h3>ファイルから選択</h3>
+                            <label class="file-picker" for="template" aria-label="Excelファイル">
+                                <input id="template" name="template" type="file" accept=".xlsx,.xlsm">
+                            </label>
+                            <p class="field-note">このファイルをブラウザ保存する（任意）</p>
+                            <div class="template-save-row">
+                                <input id="templateSlot" type="text" placeholder="保存名（例：標準テンプレート）">
+                                <button id="saveTemplate" class="btn btn-secondary" type="button">保存</button>
+                            </div>
+                        </div>
+                        <div class="template-select-col">
+                            <h3>ブラウザ保存データから選択</h3>
+                            <div id="templateSavedList" class="saved-list saved-list-bordered" aria-live="polite"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="transfer-actions">
+                    <button class="btn btn-primary" type="submit">転記実行</button>
+                    <a id="openOutputFile" class="btn btn-ghost" href="{{ url_for('open_output_file') }}">Excelを開く</a>
+                    <a id="openOutputFolder" class="btn btn-ghost" href="{{ url_for('open_output_folder') }}">フォルダを開く</a>
+                </div>
+                <pre id="logArea" class="log-area" aria-live="polite">&gt; 準備完了。各項目を入力して転記を実行してください。</pre>
+                <div class="log-table-wrap">
+                    <table class="log-table">
+                        <thead><tr><th>抽出項目名</th><th>Excelへの転記成否</th><th>転記テキスト</th></tr></thead>
+                        <tbody id="logTableBody"><tr><td colspan="3" class="log-empty">転記結果はここに表示されます。</td></tr></tbody>
+                    </table>
+                </div>
+                <div class="section-close-row">
+                    <button class="btn btn-ghost section-close" type="button" data-target="transfer-section-body">▲ このセクションを閉じる</button>
+                </div>
+            </div>
+        </section>
+
+        <input id="templateBase64" name="template_base64" type="hidden">
+        <input id="templateName" name="template_name" type="hidden">
+        <input id="useExperimentReportUrlRules" name="use_experiment_report_url_rules" type="hidden" value="">
+        <input id="signedInSystemId" name="system_id" type="hidden" value="">
+    </form>
+
+    <div id="settingsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+        <div class="modal-box">
+            <div class="modal-box-head">
+                <h2 id="settingsModalTitle">設定</h2>
+                <button id="closeSettings" class="btn btn-ghost" type="button" aria-label="閉じる">×</button>
+            </div>
+            <label class="settings-option">
+                <input id="settingExperimentReportUrl" type="checkbox">
+                <span>実験報告書向けのURL自動付与を使う</span>
+            </label>
+            <p class="modal-help">このURL自動付与は、一部CS実製品の文書番号・特許出願番号の書式にのみ対応した専用処理です。対象外の業務ではオフのままご利用ください。この設定はこのブラウザに保存されます。</p>
+
+            <hr class="modal-divider">
+            <h3 class="modal-section-title">利用者情報登録</h3>
+            <div class="user-register-grid">
+                <div class="user-register-row">
+                    <label for="departmentSelect">所属課</label>
+                    <select id="departmentSelect"></select>
+                </div>
+                <div class="user-register-row">
+                    <label for="registerUserName">利用者名</label>
+                    <input id="registerUserName" type="text" placeholder="例：山田 太郎">
+                </div>
+                <div class="user-register-row">
+                    <label for="registerSystemId">情報システムID</label>
+                    <input id="registerSystemId" type="text" placeholder="例：U0012345">
+                </div>
+                <div class="user-register-actions">
+                    <button id="registerUser" class="btn btn-primary" type="button">登録してサインイン</button>
+                    <span id="registerUserStatus" class="field-note" aria-live="polite"></span>
+                </div>
+            </div>
+            <div class="saved-block" id="myUserBlock">
+                <h3>自分の登録情報</h3>
+                <div id="myUserEditor" class="user-register-grid hidden">
+                    <div class="user-register-row">
+                        <label for="myDepartmentSelect">所属課</label>
+                        <select id="myDepartmentSelect"></select>
+                    </div>
+                    <div class="user-register-row">
+                        <label for="myUserName">利用者名</label>
+                        <input id="myUserName" type="text">
+                    </div>
+                    <div class="user-register-row">
+                        <label>情報システムID</label>
+                        <span id="myUserSystemId" class="field-note"></span>
+                    </div>
+                    <div class="user-register-actions">
+                        <button id="updateUser" class="btn btn-primary" type="button">修正を保存</button>
+                        <span id="updateUserStatus" class="field-note" aria-live="polite"></span>
+                    </div>
+                </div>
+                <p id="myUserEmpty" class="field-note">サインインすると、自分の登録情報を確認・修正できます。</p>
+            </div>
+
+            <div class="modal-box-actions">
+                <button id="closeSettingsBottom" class="btn btn-secondary" type="button">閉じる</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="signInModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="signInModalTitle">
+        <div class="modal-box">
+            <div class="modal-box-head">
+                <h2 id="signInModalTitle">サインイン</h2>
+            </div>
+            <p class="modal-help">情報システムIDを入力してサインインしてください。初めてご利用の場合は、右上の「⚙️ 設定」から利用者登録を行ってください。</p>
+            <label class="file-picker" for="signInSystemId">情報システムID
+                <input id="signInSystemId" type="text" placeholder="例：U0012345">
+            </label>
+            <div class="modal-box-actions modal-box-actions-start">
+                <button id="signInButton" class="btn btn-primary" type="button">サインイン</button>
+                <span id="signInStatus" class="field-note" aria-live="polite"></span>
+            </div>
+        </div>
+    </div>
+
+    <div id="usageModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="usageModalTitle">
+        <div class="modal-box modal-box-wide">
+            <div class="modal-box-head">
+                <h2 id="usageModalTitle">部門別の利用状況</h2>
+                <button id="closeUsage" class="btn btn-ghost" type="button" aria-label="閉じる">×</button>
+            </div>
+            <div id="usageChart" class="usage-chart"></div>
+            <div class="log-table-wrap">
+                <table class="log-table">
+                    <thead><tr><th>所属課</th><th>登録者数</th><th>利用回数</th><th>最終利用日時</th></tr></thead>
+                    <tbody id="usageSummaryBody"><tr><td colspan="4" class="log-empty">読み込み中です…</td></tr></tbody>
+                </table>
+            </div>
+            <div class="modal-box-actions">
+                <button id="closeUsageBottom" class="btn btn-secondary" type="button">閉じる</button>
+            </div>
+        </div>
+    </div>
+
+</main>
+<script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
