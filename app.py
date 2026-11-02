@@ -3,13 +3,15 @@ from __future__ import annotations
 import base64
 import json
 import os
-from datetime import datetime
+import secrets
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from flask import Flask, flash, jsonify, redirect, render_template, request, send_file, url_for
+from flask import Flask, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from werkzeug.utils import secure_filename
 
 import db
+import ad_auth
 from ai_json_utils import normalize_config, normalize_main_data, parse_json_input
 from excel_transfer import build_operations, write_named_ranges
 
@@ -19,13 +21,75 @@ ALLOWED_TEMPLATE_EXTENSIONS = {".xlsx", ".xlsm"}
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
-app.secret_key = "change-this-secret-key"
+secret_path = BASE_DIR / ".session_secret"
+if os.environ.get("SESSION_SECRET"):
+    app.secret_key = os.environ["SESSION_SECRET"]
+else:
+    try:
+        with secret_path.open("x", encoding="ascii") as secret_file:
+            secret_file.write(secrets.token_hex(32))
+    except FileExistsError:
+        pass
+    app.secret_key = secret_path.read_text(encoding="ascii").strip()
+if len(app.secret_key) < 32:
+    raise RuntimeError("SESSION_SECRET must contain at least 32 characters.")
+app.config.update(
+    ALLOW_INSECURE_HTTP=os.environ.get("ALLOW_INSECURE_HTTP", "false").lower() == "true",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_HTTPS_ONLY", "false").lower() == "true",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    SESSION_REFRESH_EACH_REQUEST=False,
+)
+if app.config["ALLOW_INSECURE_HTTP"]:
+    if app.config["SESSION_COOKIE_SECURE"]:
+        raise RuntimeError("HTTP test mode cannot be combined with SESSION_HTTPS_ONLY=true.")
+    app.logger.warning("HTTP LAN TEST MODE: passwords and session cookies are not encrypted. Use test accounts only.")
 last_output_path: Path | None = None
+
+
+@app.before_request
+def protect_requests():
+    if request.endpoint == "static":
+        return None
+    local_request = (
+        request.remote_addr in {"127.0.0.1", "::1"}
+        and request.host.split(":")[0] in {"localhost", "127.0.0.1"}
+    )
+    if not request.is_secure and not local_request and not app.config["ALLOW_INSECURE_HTTP"]:
+        return jsonify({"ok": False, "error": "AD認証を使用するにはHTTPSでアクセスしてください。HTTPは同じPC内の確認専用です。"}), 403
+    if request.method == "POST":
+        token = session.get("csrf_token")
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not isinstance(token, str) or not secrets.compare_digest(token.encode("utf-8"), supplied.encode("utf-8")):
+            return jsonify({"ok": False, "error": "画面を再読み込みしてから操作してください。"}), 400
+    if request.endpoint in {"index", "api_sign_in", "api_session", "api_sign_out"}:
+        return None
+    system_id = session.get("ad_system_id")
+    if not isinstance(system_id, str):
+        return jsonify({"ok": False, "error": "AD認証でサインインしてください。"}), 401
+    try:
+        g.user = db.find_user_by_system_id(system_id)
+    except Exception:
+        app.logger.exception("Failed to load authenticated user")
+        return jsonify({"ok": False, "error": "利用者情報を取得できません。管理者にお問い合わせください。"}), 503
+    if g.user is None and request.endpoint not in {"api_list_departments", "api_add_user", "api_list_users"}:
+        return jsonify({"ok": False, "error": "設定画面から利用者登録を行ってください。"}), 403
+    return None
+
+
+@app.after_request
+def prevent_auth_caching(response):
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(32)
+    return render_template("index.html", csrf_token=session["csrf_token"])
 
 
 @app.get("/api/departments")
@@ -48,34 +112,59 @@ def api_usage_summary():
 
 @app.post("/api/sign-in")
 def api_sign_in():
+    session.pop("ad_system_id", None)
     try:
-        user = db.find_user_by_system_id(request.form.get("system_id", ""))
-        if user is None:
-            return jsonify({"ok": False, "error": "情報システムIDが見つかりません。設定画面から利用者登録を行ってください。"}), 404
-        return jsonify({"ok": True, "user": user})
-    except Exception as exc:
+        system_id = ad_auth.authenticate(
+            request.form.get("system_id", "").strip(), request.form.get("password", "")
+        )
+        user = db.find_user_by_system_id(system_id)
+        csrf_token = session["csrf_token"]
+        session.clear()
+        session["csrf_token"] = csrf_token
+        session["ad_system_id"] = system_id
+        session.permanent = True
+        return jsonify({"ok": True, "system_id": system_id, "user": user})
+    except ad_auth.InvalidCredentials:
+        return jsonify({"ok": False, "error": "情報システムIDまたはADパスワードを確認してください。"}), 401
+    except ad_auth.AuthenticationUnavailable:
+        return jsonify({"ok": False, "error": "AD認証サービスに接続できません。しばらく待つか管理者にお問い合わせください。"}), 503
+    except Exception:
         app.logger.exception("Failed to sign in")
-        return jsonify({"ok": False, "error": str(exc)}), 500
+        return jsonify({"ok": False, "error": "サインイン処理に失敗しました。管理者にお問い合わせください。"}), 500
+
+
+@app.get("/api/session")
+def api_session():
+    system_id = session.get("ad_system_id")
+    if not system_id:
+        return jsonify({"ok": True, "system_id": None, "user": None})
+    try:
+        return jsonify({"ok": True, "system_id": system_id, "user": db.find_user_by_system_id(system_id)})
+    except Exception:
+        app.logger.exception("Failed to restore session")
+        return jsonify({"ok": False, "error": "利用者情報を取得できません。"}), 503
+
+
+@app.post("/api/sign-out")
+def api_sign_out():
+    csrf_token = session["csrf_token"]
+    session.clear()
+    session["csrf_token"] = csrf_token
+    return jsonify({"ok": True})
 
 
 @app.get("/api/users")
 def api_list_users():
-    try:
-        system_id = request.args.get("system_id", "").strip()
-        if not system_id:
-            return jsonify({"ok": True, "users": []})
-        user = db.find_user_by_system_id(system_id)
-        return jsonify({"ok": True, "users": [user] if user else []})
-    except Exception as exc:
-        app.logger.exception("Failed to list users")
-        return jsonify({"ok": False, "error": str(exc)}), 500
+    return jsonify({"ok": True, "users": [g.user] if g.user else []})
 
 
 @app.post("/api/users")
 def api_add_user():
+    if g.user is not None:
+        return jsonify({"ok": False, "error": "登録済みです。「自分の登録情報」から修正してください。"}), 409
     try:
         department_id = int(request.form.get("department_id", "0") or 0)
-        user = db.add_user(department_id, request.form.get("user_name", ""), request.form.get("system_id", ""))
+        user = db.add_user(department_id, request.form.get("user_name", ""), session["ad_system_id"])
         return jsonify({"ok": True, "user": user})
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -88,7 +177,7 @@ def api_add_user():
 def api_update_user():
     try:
         department_id = int(request.form.get("department_id", "0") or 0)
-        user = db.update_user(request.form.get("system_id", ""), department_id, request.form.get("user_name", ""))
+        user = db.update_user(session["ad_system_id"], department_id, request.form.get("user_name", ""))
         return jsonify({"ok": True, "user": user})
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -135,12 +224,11 @@ def transfer():
         app.logger.exception("Excel transfer failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
 
-    system_id = request.form.get("system_id", "").strip()
-    if system_id:
-        try:
-            db.record_usage(system_id)
-        except Exception:
-            app.logger.exception("Failed to record department usage")
+    try:
+        db.record_usage(session["ad_system_id"])
+    except Exception:
+        app.logger.exception("Failed to record department usage")
+        return jsonify({"ok": False, "error": "利用実績の記録に失敗したため、転記を完了できませんでした。"}), 503
 
     stem = Path(secure_filename(source_filename)).stem
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -155,7 +243,7 @@ def transfer():
     return response
 
 
-@app.get("/open-output-file")
+@app.post("/open-output-file")
 def open_output_file():
     if last_output_path is None or not last_output_path.exists():
         flash("出力ファイルがまだありません。", "error")
@@ -165,7 +253,7 @@ def open_output_file():
     return redirect(url_for("index"))
 
 
-@app.get("/open-output-folder")
+@app.post("/open-output-folder")
 def open_output_folder():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if hasattr(os, "startfile"):
@@ -180,4 +268,4 @@ def request_entity_too_large(_error):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5101, debug=True, use_debugger=False)
+    app.run(host="127.0.0.1", port=5101, debug=False)

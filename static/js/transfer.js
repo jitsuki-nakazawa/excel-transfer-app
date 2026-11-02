@@ -1,11 +1,11 @@
 // 転記結果の表示・ダウンロード処理、出力ファイル/フォルダを開くリンクの補助。
-import { byId, appendLog } from "./state.js";
+import { byId, appendLog, apiFetch } from "./state.js";
 
 export async function openOutputWithoutNavigation(event, targetId, successMessage) {
     event.preventDefault();
     const scrollY = window.scrollY;
     try {
-        const response = await fetch(event.currentTarget.href, { redirect: "follow" });
+        const response = await apiFetch(event.currentTarget.href, { method: "POST", redirect: "follow" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         appendLog(successMessage);
     } catch (error) {

@@ -7,3 +7,5 @@ __pycache__/
 /テストデータ/
 *.accdb
 *.mdb
+.session_secret
+.pytest_cache/

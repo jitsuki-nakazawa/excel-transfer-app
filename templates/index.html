@@ -3,6 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <title>Excel転記ツール</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
@@ -193,7 +194,6 @@
         <input id="templateBase64" name="template_base64" type="hidden">
         <input id="templateName" name="template_name" type="hidden">
         <input id="useExperimentReportUrlRules" name="use_experiment_report_url_rules" type="hidden" value="">
-        <input id="signedInSystemId" name="system_id" type="hidden" value="">
     </form>
 
     <div id="settingsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
@@ -221,10 +221,10 @@
                 </div>
                 <div class="user-register-row">
                     <label for="registerSystemId">情報システムID</label>
-                    <input id="registerSystemId" type="text" placeholder="例：U0012345">
+                    <input id="registerSystemId" type="text" readonly>
                 </div>
                 <div class="user-register-actions">
-                    <button id="registerUser" class="btn btn-primary" type="button">登録してサインイン</button>
+                    <button id="registerUser" class="btn btn-primary" type="button">認証済みの本人情報を登録</button>
                     <span id="registerUserStatus" class="field-note" aria-live="polite"></span>
                 </div>
             </div>
@@ -262,9 +262,12 @@
             <div class="modal-box-head">
                 <h2 id="signInModalTitle">サインイン</h2>
             </div>
-            <p class="modal-help">情報システムIDを入力してサインインしてください。初めてご利用の場合は、右上の「⚙️ 設定」から利用者登録を行ってください。</p>
+            <p class="modal-help">情報システムIDとADパスワードで本人確認を行います。初めてご利用の場合は、AD認証後に所属課・利用者名を登録してください。パスワードは保存しません。</p>
             <label class="file-picker" for="signInSystemId">情報システムID
-                <input id="signInSystemId" type="text" placeholder="例：U0012345">
+                <input id="signInSystemId" type="text" placeholder="例：U0012345" autocomplete="username">
+            </label>
+            <label class="file-picker" for="signInPassword">ADパスワード
+                <input id="signInPassword" type="password" autocomplete="current-password">
             </label>
             <div class="modal-box-actions modal-box-actions-start">
                 <button id="signInButton" class="btn btn-primary" type="button">サインイン</button>

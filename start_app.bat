@@ -16,7 +16,7 @@ if not exist ".venv\Scripts\python.exe" (
 
     netstat -ano | findstr ":5101 .*LISTENING" >nul
 if errorlevel 1 (
-    start "定型項目転記サーバー" /b ".venv\Scripts\python.exe" -m waitress --host=0.0.0.0 --port=5101 --threads=8 app:app
+    start "Excel Transfer" /b ".venv\Scripts\python.exe" -m waitress --host=127.0.0.1 --port=5101 --threads=8 app:app
     timeout /t 2 /nobreak >nul
 )
 

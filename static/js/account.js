@@ -1,10 +1,11 @@
 // 所属課・利用者登録、サインイン、部門別利用状況（表とグラフ）。
-import { byId } from "./state.js";
+import { byId, apiFetch } from "./state.js";
 
-const SIGNED_IN_SYSTEM_ID_KEY = "report-transfer-signed-in-system-id";
+let authenticatedSystemId = null;
+localStorage.removeItem("report-transfer-signed-in-system-id");
 
 export async function loadDepartments() {
-    const response = await fetch("/api/departments");
+    const response = await apiFetch("/api/departments");
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || "所属課の取得に失敗しました。");
     return body.departments;
@@ -22,9 +23,9 @@ function renderDepartmentOptions(departments, selectedId) {
     if (selectedId) select.value = String(selectedId);
 }
 
-async function loadMyUser(systemId) {
-    if (!systemId) return null;
-    const response = await fetch(`/api/users?system_id=${encodeURIComponent(systemId)}`);
+async function loadMyUser() {
+    if (!authenticatedSystemId) return null;
+    const response = await apiFetch("/api/users");
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || "利用者情報の取得に失敗しました。");
     return body.users[0] || null;
@@ -46,7 +47,11 @@ function renderMyUser(user) {
 }
 
 export async function refreshUserRegistrationPanel(selectedDepartmentId) {
-    const [departments, myUser] = await Promise.all([loadDepartments(), loadMyUser(getStoredSystemId())]);
+    if (!authenticatedSystemId) {
+        byId("registerUserStatus").textContent = "先にAD認証でサインインしてください。";
+        return;
+    }
+    const [departments, myUser] = await Promise.all([loadDepartments(), loadMyUser()]);
     renderDepartmentOptions(departments, selectedDepartmentId);
     const myDepartmentSelect = byId("myDepartmentSelect");
     myDepartmentSelect.innerHTML = byId("departmentSelect").innerHTML;
@@ -56,7 +61,7 @@ export async function refreshUserRegistrationPanel(selectedDepartmentId) {
 
 
 async function loadUsageSummary() {
-    const response = await fetch("/api/usage-summary");
+    const response = await apiFetch("/api/usage-summary");
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || "部門別利用状況の取得に失敗しました。");
     return body.summary;
@@ -105,30 +110,61 @@ export async function refreshUsageSummary() {
     renderUsageChart(summary);
 }
 
-function applySignedInUser(user) {
-    byId("signedInSystemId").value = user.system_id;
+export function applySignedInUser(user) {
     byId("signedInUserLabel").textContent = `サインイン中：${user.user_name}（${user.department_name}）`;
     byId("signOutButton").classList.remove("hidden");
     byId("signInModal").classList.add("hidden");
-    localStorage.setItem(SIGNED_IN_SYSTEM_ID_KEY, user.system_id);
 }
 
 export function clearSignedInUser() {
-    byId("signedInSystemId").value = "";
+    authenticatedSystemId = null;
+    byId("registerSystemId").value = "";
+    byId("signInPassword").value = "";
     byId("signedInUserLabel").textContent = "";
     byId("signOutButton").classList.add("hidden");
-    localStorage.removeItem(SIGNED_IN_SYSTEM_ID_KEY);
+    byId("settingsModal").classList.add("hidden");
+    byId("usageModal").classList.add("hidden");
+    renderMyUser(null);
     byId("signInModal").classList.remove("hidden");
 }
 
-export async function trySignIn(systemId) {
-    const response = await fetch("/api/sign-in", { method: "POST", body: new URLSearchParams({ system_id: systemId }) });
+function applySession(body) {
+    authenticatedSystemId = body.system_id;
+    if (!authenticatedSystemId) {
+        clearSignedInUser();
+        return;
+    }
+    byId("registerSystemId").value = authenticatedSystemId;
+    byId("signOutButton").classList.remove("hidden");
+    byId("signInModal").classList.add("hidden");
+    if (body.user) {
+        applySignedInUser(body.user);
+    } else {
+        byId("signedInUserLabel").textContent = `AD認証済み：${authenticatedSystemId}（利用者登録が必要です）`;
+        byId("openSettings").click();
+    }
+}
+
+export async function trySignIn(systemId, password) {
+    const response = await apiFetch("/api/sign-in", {
+        method: "POST", body: new URLSearchParams({ system_id: systemId, password }),
+    });
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || "サインインに失敗しました。");
-    applySignedInUser(body.user);
+    applySession(body);
     return body.user;
 }
 
-export function getStoredSystemId() {
-    return localStorage.getItem(SIGNED_IN_SYSTEM_ID_KEY);
+export async function restoreSession() {
+    const response = await apiFetch("/api/session");
+    const body = await response.json();
+    if (!body.ok) throw new Error(body.error || "セッションを確認できませんでした。");
+    applySession(body);
+}
+
+export async function signOut() {
+    const response = await apiFetch("/api/sign-out", { method: "POST" });
+    const body = await response.json();
+    if (!body.ok) throw new Error(body.error || "サインアウトに失敗しました。");
+    clearSignedInUser();
 }

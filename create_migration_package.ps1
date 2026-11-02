@@ -36,7 +36,8 @@ New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
 # .venv / __pycache__ / .pytest_cache を除外してコピー（robocopyの終了コード1,2,3は正常）
 $robocopyArgs = @(
-    $sourceRoot, $stagingDir, "/E", "/XD", ".venv", "__pycache__", ".pytest_cache",
+    $sourceRoot, $stagingDir, "/E", "/XD", ".venv", "__pycache__", ".pytest_cache", ".git",
+    "/XF", ".session_secret", ".env",
     "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS"
 )
 robocopy @robocopyArgs | Out-Null

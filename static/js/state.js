@@ -9,6 +9,18 @@ export const state = {
 
 export const byId = (id) => document.getElementById(id);
 
+export async function apiFetch(url, options = {}) {
+    const headers = new Headers(options.headers);
+    if ((options.method || "GET").toUpperCase() === "POST") {
+        headers.set("X-CSRF-Token", document.querySelector('meta[name="csrf-token"]').content);
+    }
+    const response = await fetch(url, { ...options, headers });
+    if (response.status === 401) {
+        document.dispatchEvent(new Event("authentication-required"));
+    }
+    return response;
+}
+
 export function appendLog(message) {
     const area = byId("logArea");
     if (!area) return;

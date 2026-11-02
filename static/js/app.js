@@ -1,12 +1,13 @@
 // エントリーポイント：各モジュールを読み込み、画面のイベント配線のみを担当する。
-import { state, byId, appendLog } from "./state.js";
+import { state, byId, appendLog, apiFetch } from "./state.js";
 import { initSectionToggles, updateSectionStatus } from "./sections.js";
 import { PREFIX_TEMPLATE, PREFIX_CONFIG, AI_ANSWER_KEY, saveItem, bytesToBase64, fileStem } from "./storage.js";
 import { configFromRows, rowsFromConfig, renderEditor, syncConfig } from "./config-editor.js";
 import { refreshSavedTemplates, refreshSavedConfigs } from "./saved-items.js";
 import { copyPrompt, saveAiAnswer, clearAiAnswer, updateResultPreview, syncResultToInput } from "./result-preview.js";
 import {
-    refreshUserRegistrationPanel, refreshUsageSummary, clearSignedInUser, trySignIn, getStoredSystemId,
+    refreshUserRegistrationPanel, refreshUsageSummary, clearSignedInUser, trySignIn,
+    applySignedInUser, restoreSession, signOut,
 } from "./account.js";
 import { openOutputWithoutNavigation, renderTransferDetails, decodeTransferDetails, downloadTransferResult } from "./transfer.js";
 
@@ -39,15 +40,14 @@ function initSettingsModal() {
     byId("registerUser").addEventListener("click", async () => {
         const departmentId = byId("departmentSelect").value;
         const userName = byId("registerUserName").value.trim();
-        const systemId = byId("registerSystemId").value.trim();
         if (!departmentId) { byId("registerUserStatus").textContent = "所属課を選択してください。"; return; }
-        if (!userName || !systemId) { byId("registerUserStatus").textContent = "利用者名と情報システムIDを入力してください。"; return; }
+        if (!userName) { byId("registerUserStatus").textContent = "利用者名を入力してください。"; return; }
         try {
-            const response = await fetch("/api/users", { method: "POST", body: new URLSearchParams({ department_id: departmentId, user_name: userName, system_id: systemId }) });
+            const response = await apiFetch("/api/users", { method: "POST", body: new URLSearchParams({ department_id: departmentId, user_name: userName }) });
             const body = await response.json();
             if (!body.ok) throw new Error(body.error || "利用者の登録に失敗しました。");
-            byId("registerUserName").value = ""; byId("registerSystemId").value = "";
-            await trySignIn(systemId);
+            byId("registerUserName").value = "";
+            applySignedInUser(body.user);
             await refreshUserRegistrationPanel(departmentId);
             byId("registerUserStatus").textContent = `利用者「${body.user.user_name}」を登録してサインインしました。`;
         } catch (error) { byId("registerUserStatus").textContent = error.message; }
@@ -56,14 +56,13 @@ function initSettingsModal() {
     byId("updateUser").addEventListener("click", async () => {
         const departmentId = byId("myDepartmentSelect").value;
         const userName = byId("myUserName").value.trim();
-        const systemId = byId("myUserSystemId").textContent.trim();
         if (!departmentId) { byId("updateUserStatus").textContent = "所属課を選択してください。"; return; }
         if (!userName) { byId("updateUserStatus").textContent = "利用者名を入力してください。"; return; }
         try {
-            const response = await fetch("/api/users/update", { method: "POST", body: new URLSearchParams({ department_id: departmentId, user_name: userName, system_id: systemId }) });
+            const response = await apiFetch("/api/users/update", { method: "POST", body: new URLSearchParams({ department_id: departmentId, user_name: userName }) });
             const body = await response.json();
             if (!body.ok) throw new Error(body.error || "利用者情報の修正に失敗しました。");
-            await trySignIn(systemId);
+            applySignedInUser(body.user);
             await refreshUserRegistrationPanel(departmentId);
             byId("updateUserStatus").textContent = "登録情報を更新しました。";
         } catch (error) { byId("updateUserStatus").textContent = error.message; }
@@ -75,7 +74,7 @@ function initUsageModal() {
     const openUsageModal = (event) => {
         if (event) event.preventDefault();
         usageModal.classList.remove("hidden");
-        refreshUsageSummary().catch((error) => { byId("usageSummaryBody").innerHTML = `<tr><td colspan="4" class="log-empty">${error.message}</td></tr>`; });
+        refreshUsageSummary().catch((error) => { byId("usageSummaryBody").textContent = error.message; });
     };
     const closeUsageModal = () => usageModal.classList.add("hidden");
     byId("openUsageSummary").addEventListener("click", openUsageModal);
@@ -86,22 +85,34 @@ function initUsageModal() {
 }
 
 function initSignIn() {
-    byId("signOutButton").addEventListener("click", clearSignedInUser);
+    document.addEventListener("authentication-required", clearSignedInUser);
+    byId("signOutButton").addEventListener("click", async () => {
+        try { await signOut(); }
+        catch (error) { appendLog(error.message); alert(error.message); }
+    });
     byId("signInButton").addEventListener("click", async () => {
         const systemId = byId("signInSystemId").value.trim();
-        if (!systemId) { byId("signInStatus").textContent = "情報システムIDを入力してください。"; return; }
+        const password = byId("signInPassword").value;
+        if (!systemId || !password) { byId("signInStatus").textContent = "情報システムIDとADパスワードを入力してください。"; return; }
+        byId("signInButton").disabled = true;
+        byId("signInStatus").textContent = "AD認証中です…";
         try {
-            await trySignIn(systemId);
+            await trySignIn(systemId, password);
             byId("signInStatus").textContent = "";
             byId("signInSystemId").value = "";
         } catch (error) { byId("signInStatus").textContent = error.message; }
+        finally {
+            byId("signInPassword").value = "";
+            byId("signInButton").disabled = false;
+        }
     });
-    const storedSystemId = getStoredSystemId();
-    if (storedSystemId) {
-        trySignIn(storedSystemId).catch(() => { clearSignedInUser(); });
-    } else {
+    byId("signInPassword").addEventListener("keydown", (event) => {
+        if (event.key === "Enter") byId("signInButton").click();
+    });
+    restoreSession().catch((error) => {
         clearSignedInUser();
-    }
+        byId("signInStatus").textContent = error.message;
+    });
 }
 
 function initTemplatePanel() {
@@ -204,7 +215,7 @@ function initTransferForm() {
         byId("templateName").value = state.template.name;
         const form = event.currentTarget;
         try {
-            const response = await fetch(form.action, { method: "POST", body: new FormData(form) });
+            const response = await apiFetch(form.action, { method: "POST", body: new FormData(form) });
             if (!response.ok) {
                 let message = `サーバーエラー（HTTP ${response.status}）`;
                 try { const errorBody = await response.json(); if (errorBody.error) message += `: ${errorBody.error}`; } catch (_error) { }

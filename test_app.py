@@ -8,12 +8,33 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
 
 import db
+import ad_auth
+import app as app_module
 from app import app
+
+
+def make_client(system_id="U0012345"):
+    client = app.test_client()
+    with client.session_transaction() as session:
+        session["csrf_token"] = "test-csrf-token"
+        if system_id:
+            session["ad_system_id"] = system_id
+    client.environ_base["HTTP_X_CSRF_TOKEN"] = "test-csrf-token"
+    return client
+
+
+@pytest.fixture
+def transfer_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(db, "find_user_by_system_id", lambda system_id: {"system_id": system_id})
+    monkeypatch.setattr(db, "record_usage", lambda system_id: None)
+    return make_client()
 
 
 @pytest.fixture
 def isolated_db(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "users.accdb")
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", tmp_path / "output")
     yield db.DB_PATH
 
 
@@ -30,8 +51,8 @@ def make_template() -> bytes:
     return output.getvalue()
 
 
-def test_transfer_writes_named_ranges():
-    client = app.test_client()
+def test_transfer_writes_named_ranges(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -54,8 +75,8 @@ def test_transfer_writes_named_ranges():
     assert {item["name"] for item in details["details"] if item["status"] == "success"} >= {"案件名", "参考URL_1"}
 
 
-def test_transfer_accepts_href_and_url_string_items():
-    client = app.test_client()
+def test_transfer_accepts_href_and_url_string_items(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -72,8 +93,8 @@ def test_transfer_accepts_href_and_url_string_items():
     assert sheet["B3"].hyperlink.target == "https://example.com/href"
 
 
-def test_transfer_applies_config_url_rules():
-    client = app.test_client()
+def test_transfer_applies_config_url_rules(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -96,8 +117,8 @@ def test_transfer_applies_config_url_rules():
     assert sheet["B3"].hyperlink.target == "https://example.com/docs?no=123"
 
 
-def test_transfer_without_url_rules_leaves_plain_text_unlinked():
-    client = app.test_client()
+def test_transfer_without_url_rules_leaves_plain_text_unlinked(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -115,8 +136,8 @@ def test_transfer_without_url_rules_leaves_plain_text_unlinked():
     assert sheet["B3"].hyperlink is None
 
 
-def test_transfer_experiment_report_url_rules_require_opt_in():
-    client = app.test_client()
+def test_transfer_experiment_report_url_rules_require_opt_in(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -151,8 +172,8 @@ def test_transfer_experiment_report_url_rules_require_opt_in():
     )
 
 
-def test_transfer_accepts_saved_template_base64():
-    client = app.test_client()
+def test_transfer_accepts_saved_template_base64(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -169,8 +190,8 @@ def test_transfer_accepts_saved_template_base64():
     assert workbook["報告"]["B2"].value == "保存テンプレート経由"
 
 
-def test_empty_config_json_infers_transfer_items():
-    client = app.test_client()
+def test_empty_config_json_infers_transfer_items(transfer_client):
+    client = transfer_client
     response = client.post(
         "/transfer",
         data={
@@ -187,7 +208,7 @@ def test_empty_config_json_infers_transfer_items():
 
 
 def test_department_master_is_seeded_and_sorted_alphabetically(isolated_db):
-    client = app.test_client()
+    client = make_client()
 
     response = client.get("/api/departments")
     assert response.status_code == 200
@@ -200,8 +221,9 @@ def test_department_master_is_seeded_and_sorted_alphabetically(isolated_db):
     assert tail == list(fixed_last)
 
 
-def test_register_user_and_sign_in(isolated_db):
-    client = app.test_client()
+def test_register_user_and_sign_in(isolated_db, monkeypatch):
+    monkeypatch.setattr(ad_auth, "authenticate", lambda system_id, password: "U0012345")
+    client = make_client()
     departments = client.get("/api/departments").get_json()["departments"]
     department = next(item for item in departments if item["name"] == "実企")
 
@@ -214,7 +236,7 @@ def test_register_user_and_sign_in(isolated_db):
 
     response = client.get("/api/users")
     assert response.status_code == 200
-    assert response.get_json()["users"] == []
+    assert response.get_json()["users"][0]["system_id"] == "U0012345"
 
     response = client.get("/api/users", query_string={"system_id": "U0012345"})
     assert response.status_code == 200
@@ -225,18 +247,21 @@ def test_register_user_and_sign_in(isolated_db):
 
     response = client.get("/api/users", query_string={"system_id": "unknown"})
     assert response.status_code == 200
-    assert response.get_json()["users"] == []
+    assert response.get_json()["users"][0]["system_id"] == "U0012345"
 
-    response = client.post("/api/sign-in", data={"system_id": "U0012345"})
+    response = client.post("/api/sign-in", data={"system_id": "U0012345", "password": "test-password"})
     assert response.status_code == 200
     assert response.get_json()["user"]["user_name"] == "山田太郎"
 
-    response = client.post("/api/sign-in", data={"system_id": "unknown"})
-    assert response.status_code == 404
+    monkeypatch.setattr(ad_auth, "authenticate", lambda system_id, password: "NEWUSER")
+    response = client.post("/api/sign-in", data={"system_id": "NEWUSER", "password": "test-password"})
+    assert response.status_code == 200
+    assert response.get_json()["user"] is None
+    assert response.get_json()["system_id"] == "NEWUSER"
 
 
 def test_register_user_requires_existing_department(isolated_db):
-    client = app.test_client()
+    client = make_client()
     response = client.post(
         "/api/users",
         data={"department_id": "9999", "user_name": "山田太郎", "system_id": "U0012345"},
@@ -246,7 +271,7 @@ def test_register_user_requires_existing_department(isolated_db):
 
 
 def test_transfer_records_usage_by_department(isolated_db):
-    client = app.test_client()
+    client = make_client()
     departments = client.get("/api/departments").get_json()["departments"]
     department = next(item for item in departments if item["name"] == "実企")
     client.post(
@@ -260,7 +285,7 @@ def test_transfer_records_usage_by_department(isolated_db):
             "template": (io.BytesIO(make_template()), "template.xlsx"),
             "ai_json": '{"single_fields":{"案件名":"利用ログ確認"}}',
             "config_json": "",
-            "system_id": "U0012345",
+            "system_id": "SOMEONE_ELSE",
         },
         content_type="multipart/form-data",
     )
@@ -270,4 +295,3 @@ def test_transfer_records_usage_by_department(isolated_db):
     row = next(item for item in summary if item["department_name"] == "実企")
     assert row["usage_count"] == 1
     assert row["user_count"] == 1
-
