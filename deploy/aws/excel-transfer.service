@@ -1,0 +1,17 @@
+[Unit]
+Description=Excel Transfer minimal app
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/opt/excel-transfer
+Environment=BEDROCK_REGION=ap-northeast-1
+ExecStart=/opt/excel-transfer/.venv/bin/python -m waitress --listen=127.0.0.1:5102 minimal_app:app
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

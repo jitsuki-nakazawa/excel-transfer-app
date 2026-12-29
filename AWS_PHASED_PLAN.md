@@ -6,6 +6,11 @@ AWSへの配備方法を確認した後、他のFlask／FastAPIアプリへ展�
 
 ## フェーズ1：最小構成
 
+- 最小検証ではAmazon Linux 2023上のEC2を使用する。
+- 最小構成は認証・DB・保存機能を使用しないため、Linuxで実行できる。
+- 現行のAD認証はWindows PowerShellと`System.DirectoryServices`／LDAP方式に依存している。
+  Linuxへ移行する場合は、Windows版を維持するか、Linux対応のLDAP認証へ再実装する必要がある。
+- 最初の検証ではデータを永続保存せず、Linux上でFlask、Excel転記、Bedrock呼び出しを確認する。
 - ユーザーがExcelと抽出定義のJSONを添付し、抽出・転記を実行する。
 - 抽出元のPDFまたはExcelをBedrockで解析し、利用者が結果を確認・修正してから転記する。
 - 生成したExcelをダウンロードする。

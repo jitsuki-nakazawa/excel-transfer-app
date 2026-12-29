@@ -20,7 +20,6 @@
 
 現行のAD認証はWindows PowerShellの`System.DirectoryServices`／LDAP方式です。
 Linux EC2へ移行するとこの実装はそのまま利用できないため、次のいずれかを別フェーズで検討します。
-
 - Windows Server EC2を使い、現行のAD認証実装を維持する
 - Linux対応のLDAP認証ライブラリへ置き換え、社内ADまたはAWS Managed Microsoft ADへの接続を承認する
 
@@ -123,7 +122,9 @@ Session ManagerとSSHの比較は次のとおりです。
 Session Manager Port Forwardingを使用すると、SSH、WinSCP、DB接続などを
 インバウンドポートを開放せずに運用接続できます。
 
-### 現在確認されたネットワーク不具合
+### 過去に確認されたネットワーク不具合（記録）
+
+`i-0167abaa7ff02e104` ではSession Manager接続を確認済みです。以下は接続できなかった時点の記録です。
 
 インスタンス `i-01d5408e72406043c` は実行中で、IAMインスタンスプロファイルと
 セキュリティグループのアウトバウンド443は問題ありません。ただし、関連サブネットには
@@ -218,6 +219,97 @@ python3 --version
 接続またはSSM Agentの状態が失敗する場合は、インスタンスロール、
 `AmazonSSMManagedInstanceCore`、サブネットのインターネット経路または
 VPCエンドポイント、DNS設定を確認します。SSHポート22は開放しません。
+
+## フェーズ1：EC2で最小版を実行する
+
+Amazon Linux 2023のEC2で `minimal_app.py` を実行し、AI抽出とExcel転記を確認した手順です。
+アプリはEC2の `127.0.0.1:5102` だけで待ち受けます。ポートは公開せず、ダミーデータのみを使用します。
+
+### 初回の準備（Session Manager）
+
+```bash
+sudo dnf install -y git python3.11
+sudo mkdir -p /opt/excel-transfer
+sudo chown ec2-user:ec2-user /opt/excel-transfer
+sudo -iu ec2-user
+```
+
+ユーザーの切り替え後に実行します。非公開リポジトリの認証を求められた場合は、アクセストークンを使用します。
+
+```bash
+git clone https://github.com/jitsuki-nakazawa/excel-transfer-app.git /opt/excel-transfer
+cd /opt/excel-transfer
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements-minimal.txt
+```
+
+### Bedrockの権限
+
+EC2のIAMロールに、次のインラインポリシーを追加します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": "arn:aws:bedrock:ap-northeast-1:517639017939:inference-profile/jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": [
+        "arn:aws:bedrock:ap-northeast-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0",
+        "arn:aws:bedrock:ap-northeast-3::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "bedrock:InferenceProfileArn": "arn:aws:bedrock:ap-northeast-1:517639017939:inference-profile/jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+        }
+      }
+    }
+  ]
+}
+```
+
+### サービスとして登録
+
+[`excel-transfer.service`](excel-transfer.service) を登録すると、EC2の起動時に自動で立ち上がり、
+異常終了時は再起動します。`ec2-user` で実行します。手動起動したプロセスがある場合は先に停止します。
+
+```bash
+pkill -f "waitress --listen=127.0.0.1:5102"
+sudo cp /opt/excel-transfer/deploy/aws/excel-transfer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now excel-transfer
+systemctl status excel-transfer --no-pager
+curl -I http://127.0.0.1:5102/
+```
+
+ログは `sudo journalctl -u excel-transfer -n 50 --no-pager` で確認します。
+
+コードの更新は次のとおりです。依存関係が変わった場合は、再起動の前に `pip install` も実行します。
+サービス定義が変わった場合は、上の `cp` と `daemon-reload` も実行します。
+
+```bash
+cd /opt/excel-transfer
+git pull
+sudo systemctl restart excel-transfer
+```
+
+### ローカルPCから接続
+
+PCに[Session Managerプラグイン](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)を入れておきます。
+
+```powershell
+aws login --profile console --region ap-northeast-1
+aws ssm start-session --profile console --region ap-northeast-1 --target i-0167abaa7ff02e104 --document-name AWS-StartPortForwardingSession --parameters "portNumber=5102,localPortNumber=5102"
+```
+
+接続中に `http://127.0.0.1:5102/` を開きます。終了時は `Ctrl+C` で停止し、`aws logout --profile console` を実行します。
+
+## マネージド保存先の構成（後続フェーズ）
 
 Windows／AD向けの既存機能を維持し、利用者・実績・保存情報をRDS PostgreSQLへ、保存Excelテンプレート本体をS3へ移します。AWSリソースの作成や配信方式はここでは定義せず、社内AWSの既存標準に合わせてください。
 
