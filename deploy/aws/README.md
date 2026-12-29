@@ -220,6 +220,192 @@ python3 --version
 `AmazonSSMManagedInstanceCore`、サブネットのインターネット経路または
 VPCエンドポイント、DNS設定を確認します。SSHポート22は開放しません。
 
+## フェーズ1：EC2で最小版を実行する
+
+Amazon Linux 2023のEC2で `minimal_app.py` を実行し、AI抽出とExcel転記を確認した手順です。
+アプリはEC2の `127.0.0.1:5102` だけで待ち受けます。ポートは公開せず、ダミーデータのみを使用します。
+
+### 初回の準備（Session Manager）
+
+```bash
+sudo dnf install -y git python3.11
+sudo mkdir -p /opt/excel-transfer
+sudo chown ec2-user:ec2-user /opt/excel-transfer
+sudo -iu ec2-user
+```
+
+ユーザーの切り替え後に実行します。非公開リポジトリの認証を求められた場合は、アクセストークンを使用します。
+
+```bash
+git clone https://github.com/jitsuki-nakazawa/excel-transfer-app.git /opt/excel-transfer
+cd /opt/excel-transfer
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements-minimal.txt
+```
+
+### Bedrockの権限
+
+EC2のIAMロールに、次のインラインポリシーを追加します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": "arn:aws:bedrock:ap-northeast-1:517639017939:inference-profile/jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": [
+        "arn:aws:bedrock:ap-northeast-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0",
+        "arn:aws:bedrock:ap-northeast-3::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "bedrock:InferenceProfileArn": "arn:aws:bedrock:ap-northeast-1:517639017939:inference-profile/jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+        }
+      }
+    }
+  ]
+}
+```
+
+### サービスとして登録
+
+[`excel-transfer.service`](excel-transfer.service) を登録すると、EC2の起動時に自動で立ち上がり、
+異常終了時は再起動します。`ec2-user` で実行します。手動起動したプロセスがある場合は先に停止します。
+
+```bash
+pkill -f "waitress --listen=127.0.0.1:5102"
+sudo cp /opt/excel-transfer/deploy/aws/excel-transfer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now excel-transfer
+systemctl status excel-transfer --no-pager
+curl -I http://127.0.0.1:5102/
+```
+
+ログは `sudo journalctl -u excel-transfer -n 50 --no-pager` で確認します。
+
+コードの更新は次のとおりです。依存関係が変わった場合は、再起動の前に `pip install` も実行します。
+サービス定義が変わった場合は、上の `cp` と `daemon-reload` も実行します。
+
+```bash
+cd /opt/excel-transfer
+git pull
+sudo systemctl restart excel-transfer
+```
+
+### ローカルPCから接続
+
+PCに[Session Managerプラグイン](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)を入れておきます。
+
+```powershell
+aws login --profile console --region ap-northeast-1
+aws ssm start-session --profile console --region ap-northeast-1 --target i-0167abaa7ff02e104 --document-name AWS-StartPortForwardingSession --parameters "portNumber=5102,localPortNumber=5102"
+```
+
+接続中に `http://127.0.0.1:5102/` を開きます。終了時は `Ctrl+C` で停止し、`aws logout --profile console` を実行します。
+
+## GitHub Actionsによるデプロイ（フェーズ3）
+
+`main` ブランチへの更新は、GitHub ActionsからSSM経由でEC2へ反映します。
+GitHub ActionsがEC2へ直接SSH接続せず、固定のデプロイスクリプトを実行する構成です。
+
+### AWS側で作成するもの
+
+Megcloud-V2の承認範囲内で、管理者または利用者が次を作成します。
+
+1. GitHub Actions用のOIDCプロバイダー
+   - プロバイダーURL：`https://token.actions.githubusercontent.com`
+   - 対象：`sts.amazonaws.com`
+2. GitHub Actions用のIAMロール
+   - 信頼ポリシーの `sub` を `main` ブランチのリポジトリに限定します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::517639017939:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:jitsuki-nakazawa/Excel-Transfer-App:ref:refs/heads/main"
+        }
+      }
+    }
+  ]
+}
+```
+
+デプロイロールには、対象インスタンスと対象SSMドキュメントだけに限定した次の権限を付与します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-1:517639017939:instance/i-0167abaa7ff02e104",
+        "arn:aws:ssm:ap-northeast-1::document/AWS-RunShellScript"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetCommandInvocation",
+      "Resource": "arn:aws:ssm:ap-northeast-1:517639017939:*"
+    }
+  ]
+}
+```
+
+組織ポリシーでOIDCプロバイダーやIAMロールの作成が禁止される場合は、このフェーズを進めず、
+承認済みの管理者に作成依頼します。
+
+### GitHub側で設定するもの
+
+リポジトリの「Settings」→「Secrets and variables」→「Actions」で、次を設定します。
+
+- `AWS_DEPLOY_ROLE_ARN`：作成したGitHub Actions用IAMロールのARN
+- `AWS_REGION`：`ap-northeast-1`
+- `EC2_INSTANCE_ID`：`i-0167abaa7ff02e104`
+
+デプロイワークフローは、OIDCで一時的なAWS認証情報を取得し、対象EC2へSSM Run Commandを送ります。
+GitHubへの長期AWSアクセスキーは保存しません。
+
+### EC2側のリポジトリ認証
+
+デプロイスクリプトは `git pull --ff-only origin main` を実行します。
+既存のGitクローンがGitHubの認証情報を保持しているか確認します。
+
+```bash
+cd /opt/excel-transfer
+git remote -v
+git fetch --dry-run
+```
+
+認証に失敗する場合は、長期パスワードではなく、読み取り専用のデプロイキーまたは承認済みの
+GitHub Appを使用します。秘密鍵はEC2外へコピーせず、サービスユーザーのSSHディレクトリに配置し、
+リポジトリのデプロイキーとして登録します。
+
+### デプロイ手順
+
+1. 手動デプロイスクリプトを確認します。
+2. `main` にコミットしてプッシュします。
+3. GitHub Actionsの「Deploy to EC2」ジョブを確認します。
+4. ジョブが成功したら、`git pull`、仮想環境更新、サービス再起動、HTTP確認まで完了しています。
+
+## マネージド保存先の構成（後続フェーズ）
+
 Windows／AD向けの既存機能を維持し、利用者・実績・保存情報をRDS PostgreSQLへ、保存Excelテンプレート本体をS3へ移します。AWSリソースの作成や配信方式はここでは定義せず、社内AWSの既存標準に合わせてください。
 
 ## 移行対象
@@ -288,7 +474,7 @@ S3削除待ちの記録は、その後の保存API操作で再試行します。
 
 ### EC2と接続
 
-- Session Managerで接続できるようになったら、ポートは公開せずSSM Port ForwardingでPCへ転送します。
+- Session Managerで接続できるようになったら、ポートを公開せずSSM Port ForwardingでPCへ転送します。
 - EC2上のアプリは `127.0.0.1:5102` で待ち受け、ブラウザーには `http://127.0.0.1:5102/` を使用します。
 - ローカルPowerShellのポート転送は接続中のみです。終了時は`Ctrl+C`で停止します。
 - EC2を再起動するとポート転送は切れるため、再起動後はローカルPCから接続し直します。
@@ -309,9 +495,9 @@ sudo journalctl -u excel-transfer -n 50 --no-pager
 ### GitHub ActionsとOIDC
 
 - 既存のGitHub OIDCプロバイダーがある場合は新規作成せず、既存プロバイダーを使用します。
-- リポジトリ名は単なる推測ではなく、CloudTrailの
+- リポジトリ名は推測ではなく、CloudTrailの
   `AssumeRoleWithWebIdentity` イベントに記録された `sub` を基準に信頼ポリシーへ設定します。
-- `aud` は通常 `sts.amazonaws.com`です。`sub` は必ず完全一致で確認します。
+- `aud` は通常 `sts.amazonaws.com`です。`sub` は完全一致で確認します。
 - 長期AWSアクセスキーはGitHub Secretsへ保存せず、OIDCで一時認証情報を取得します。
 - デプロイロールの権限は対象インスタンスと `AWS-RunShellScript` だけに限定します。
 - AssumeRoleが成功した後に失敗する場合は、まずSSMコマンドの標準出力とエラー出力を確認します。
