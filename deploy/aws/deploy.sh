@@ -3,9 +3,9 @@ set -euo pipefail
 
 cd /opt/excel-transfer
 
-git fetch --prune origin
-git checkout main
-git pull --ff-only origin main
+git -c safe.directory=/opt/excel-transfer fetch --prune origin
+git -c safe.directory=/opt/excel-transfer checkout main
+git -c safe.directory=/opt/excel-transfer pull --ff-only origin main
 
 if [ -f requirements-minimal.txt ]; then
   .venv/bin/python -m pip install -r requirements-minimal.txt
