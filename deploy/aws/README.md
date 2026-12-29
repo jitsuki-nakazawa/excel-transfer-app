@@ -1,5 +1,67 @@
 # AWSマネージド保存先
 
+## EC2検証環境の権限付与手順
+
+最小検証環境は、アカウント `517639017939` のリージョン `ap-northeast-1` に作成します。
+現在の操作ユーザーにはEC2・IAM・SSMパラメータの参照権限が不足しているため、管理者が次を付与してから
+インスタンスを作成します。
+
+作成時の構成は次のとおりです。
+
+- Amazon Linux 2023、`t3.micro`
+- インバウンド許可ルールなし
+- `Session Manager` のみで接続
+- EC2インスタンスロールへ `AmazonSSMManagedInstanceCore` を付与
+- 一般公開用のElastic IP、ロードバランサー、SSHキーは作成しない
+
+### 1. AWS管理者が権限を付与
+
+AWSマネージドポリシーだけを付与する場合は、操作ユーザーへ次のポリシーを一時的に関連付けます。
+
+- `AmazonEC2ReadOnlyAccess`
+- `IAMReadOnlyAccess`
+- `AWSSupportAccess`
+
+作成権限は、別途インラインポリシーまたは承認済みのCloudFormationロールで付与します。
+最低限必要なのは次の操作です。
+
+```text
+ec2:DescribeVpcs
+ec2:DescribeSubnets
+ec2:DescribeImages
+ec2:DescribeInstanceTypes
+ec2:DescribeSecurityGroups
+ec2:CreateSecurityGroup
+ec2:RunInstances
+ec2:CreateTags
+ec2:DescribeInstances
+iam:CreateRole
+iam:AttachRolePolicy
+iam:GetRole
+iam:CreateInstanceProfile
+iam:AddRoleToInstanceProfile
+iam:PassRole
+ssm:GetParameters
+```
+
+インスタンス作成権限には、使用するVPC・サブネット・AMI・インスタンスプロファイル・インスタンスロールへの
+リソース制限を設定します。使用している組織ポリシーやSCPで禁止されている操作を迂回しないでください。
+
+### 2. 権限付与後に確認
+
+操作ユーザーで次を実行し、権限とリージョンを確認します。
+
+```powershell
+aws sts get-caller-identity --output table
+aws configure get region
+aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[].VpcId' --output table
+aws ec2 describe-subnets --filters Name=default-for-az,Values=true --query 'Subnets[].SubnetId' --output table
+aws ssm get-parameters --names /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query 'Parameters[].Value' --output text
+```
+
+表示される結果が空の場合は、デフォルトVPCまたはデフォルトサブネットが存在しないため、
+管理者承認済みの専用VPC・サブネットを指定して作成します。
+
 Windows／AD向けの既存機能を維持し、利用者・実績・保存情報をRDS PostgreSQLへ、保存Excelテンプレート本体をS3へ移します。AWSリソースの作成や配信方式はここでは定義せず、社内AWSの既存標準に合わせてください。
 
 ## 移行対象
