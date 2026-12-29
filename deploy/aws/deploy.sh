@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+
+cd /opt/excel-transfer
+
+git fetch --prune origin
+git checkout main
+git pull --ff-only origin main
+
+if [ -f requirements-minimal.txt ]; then
+  .venv/bin/python -m pip install -r requirements-minimal.txt
+fi
+
+if [ -f deploy/aws/excel-transfer.service ]; then
+  if ! cmp -s deploy/aws/excel-transfer.service /etc/systemd/system/excel-transfer.service; then
+    sudo cp deploy/aws/excel-transfer.service /etc/systemd/system/excel-transfer.service
+    sudo systemctl daemon-reload
+  fi
+fi
+
+sudo systemctl restart excel-transfer
+sudo systemctl is-active --quiet excel-transfer
+
+curl --fail --silent --show-error --head --max-time 10 \
+  http://127.0.0.1:5102/ >/dev/null

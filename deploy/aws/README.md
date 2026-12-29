@@ -309,6 +309,101 @@ aws ssm start-session --profile console --region ap-northeast-1 --target i-0167a
 
 接続中に `http://127.0.0.1:5102/` を開きます。終了時は `Ctrl+C` で停止し、`aws logout --profile console` を実行します。
 
+## GitHub Actionsによるデプロイ（フェーズ3）
+
+`main` ブランチへの更新は、GitHub ActionsからSSM経由でEC2へ反映します。
+GitHub ActionsがEC2へ直接SSH接続せず、固定のデプロイスクリプトを実行する構成です。
+
+### AWS側で作成するもの
+
+Megcloud-V2の承認範囲内で、管理者または利用者が次を作成します。
+
+1. GitHub Actions用のOIDCプロバイダー
+   - プロバイダーURL：`https://token.actions.githubusercontent.com`
+   - 対象：`sts.amazonaws.com`
+2. GitHub Actions用のIAMロール
+   - 信頼ポリシーの `sub` を `main` ブランチのリポジトリに限定します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::517639017939:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:jitsuki-nakazawa/Excel-Transfer-App:ref:refs/heads/main"
+        }
+      }
+    }
+  ]
+}
+```
+
+デプロイロールには、対象インスタンスと対象SSMドキュメントだけに限定した次の権限を付与します。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-1:517639017939:instance/i-0167abaa7ff02e104",
+        "arn:aws:ssm:ap-northeast-1::document/AWS-RunShellScript"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetCommandInvocation",
+      "Resource": "arn:aws:ssm:ap-northeast-1:517639017939:*"
+    }
+  ]
+}
+```
+
+組織ポリシーでOIDCプロバイダーやIAMロールの作成が禁止される場合は、このフェーズを進めず、
+承認済みの管理者に作成依頼します。
+
+### GitHub側で設定するもの
+
+リポジトリの「Settings」→「Secrets and variables」→「Actions」で、次を設定します。
+
+- `AWS_DEPLOY_ROLE_ARN`：作成したGitHub Actions用IAMロールのARN
+- `AWS_REGION`：`ap-northeast-1`
+- `EC2_INSTANCE_ID`：`i-0167abaa7ff02e104`
+
+デプロイワークフローは、OIDCで一時的なAWS認証情報を取得し、対象EC2へSSM Run Commandを送ります。
+GitHubへの長期AWSアクセスキーは保存しません。
+
+### EC2側のリポジトリ認証
+
+デプロイスクリプトは `git pull --ff-only origin main` を実行します。
+既存のGitクローンがGitHubの認証情報を保持しているか確認します。
+
+```bash
+cd /opt/excel-transfer
+git remote -v
+git fetch --dry-run
+```
+
+認証に失敗する場合は、長期パスワードではなく、読み取り専用のデプロイキーまたは承認済みの
+GitHub Appを使用します。秘密鍵はEC2外へコピーせず、サービスユーザーのSSHディレクトリに配置し、
+リポジトリのデプロイキーとして登録します。
+
+### デプロイ手順
+
+1. 手動デプロイスクリプトを確認します。
+2. `main` にコミットしてプッシュします。
+3. GitHub Actionsの「Deploy to EC2」ジョブを確認します。
+4. ジョブが成功したら、`git pull`、仮想環境更新、サービス再起動、HTTP確認まで完了しています。
+
 ## マネージド保存先の構成（後続フェーズ）
 
 Windows／AD向けの既存機能を維持し、利用者・実績・保存情報をRDS PostgreSQLへ、保存Excelテンプレート本体をS3へ移します。AWSリソースの作成や配信方式はここでは定義せず、社内AWSの既存標準に合わせてください。
