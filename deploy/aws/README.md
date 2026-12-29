@@ -62,6 +62,47 @@ aws ssm get-parameters --names /aws/service/ami-amazon-linux-latest/al2023-ami-k
 表示される結果が空の場合は、デフォルトVPCまたはデフォルトサブネットが存在しないため、
 管理者承認済みの専用VPC・サブネットを指定して作成します。
 
+### AWSマネージドコンソールでの手動作成
+
+リージョン `ap-northeast-1`、アカウント `517639017939` を選択して、EC2コンソールの
+**インスタンスを起動**を開きます。
+
+1. 名前に `excel-transfer-poc` を設定します。
+2. OSイメージで最新の **Amazon Linux 2023** を選択します。
+3. インスタンスタイプで `t3.micro` を選択します。
+4. キーペアは作成または選択せず、SSH接続を使わない構成にします。
+5. ネットワーク設定で、承認されたVPCとサブネットを選択します。
+   - デフォルトVPCが利用できる場合はデフォルトサブネットを使用します。
+   - プライベートサブネットを使う場合は、`com.amazonaws.ap-northeast-1.ssm`、
+     `ssmmessages`、`ec2messages` のVPCエンドポイントまたは承認済みのNAT経路が必要です。
+6. パブリックIPv4の割り当ては、社内AWS標準に従います。
+   Session Manager接続のみでは、インバウンドポートの開放やElastic IPは不要です。
+7. セキュリティグループは作成または選択し、インバウンドルールを空にします。
+   アウトバウンドルールは、EC2がSSM、PyPI、GitHub、Bedrockへ必要な通信を行える範囲だけ許可します。
+8. 高度な詳細のIAMインスタンスプロファイルで、次のいずれかを設定します。
+   - `AmazonSSMManagedInstanceCore` が付与された既存ロール
+   - AWSマネージドポリシーを付与する新しいロール
+9. 最小構成のストレージは検証用に `8 GiB` を目安とします。
+10. インスタンスを作成し、インスタンス状態が実行中になってから2〜5分待ちます。
+
+Session Managerで接続できることを確認します。
+
+```text
+EC2コンソール → インスタンス → excel-transfer-poc → 接続 → Session Manager → 接続
+```
+
+接続後、EC2側で次を確認します。
+
+```bash
+uname -a
+cat /etc/os-release
+python3 --version
+```
+
+接続またはSSM Agentの状態が失敗する場合は、インスタンスロール、
+`AmazonSSMManagedInstanceCore`、サブネットのインターネット経路または
+VPCエンドポイント、DNS設定を確認します。SSHポート22は開放しません。
+
 Windows／AD向けの既存機能を維持し、利用者・実績・保存情報をRDS PostgreSQLへ、保存Excelテンプレート本体をS3へ移します。AWSリソースの作成や配信方式はここでは定義せず、社内AWSの既存標準に合わせてください。
 
 ## 移行対象
