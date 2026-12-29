@@ -12,7 +12,17 @@
 - インバウンド許可ルールなし
 - `Session Manager` のみで接続
 - EC2インスタンスロールへ `AmazonSSMManagedInstanceCore` を付与
-- 一般公開用のElastic IP、ロードバランサー、SSHキーは作成しない
+- 一般公開用のElastic IP、ロードバランサーは作成しない
+- キーペアは緊急時の代替接続用に作成し、秘密鍵は社内承認済みの保管場所で厳重に管理する
+
+このLinux構成はフェーズ1の最小検証向けです。認証・DB・保存機能を使わないため、
+現行のWindows依存するAD認証を実装せずに検証できます。
+
+現行のAD認証はWindows PowerShellの`System.DirectoryServices`／LDAP方式です。
+Linux EC2へ移行するとこの実装はそのまま利用できないため、次のいずれかを別フェーズで検討します。
+
+- Windows Server EC2を使い、現行のAD認証実装を維持する
+- Linux対応のLDAP認証ライブラリへ置き換え、社内ADまたはAWS Managed Microsoft ADへの接続を承認する
 
 ### 1. AWS管理者が権限を付与
 
@@ -70,7 +80,9 @@ aws ssm get-parameters --names /aws/service/ami-amazon-linux-latest/al2023-ami-k
 1. 名前に `excel-transfer-poc` を設定します。
 2. OSイメージで最新の **Amazon Linux 2023** を選択します。
 3. インスタンスタイプで `t3.micro` を選択します。
-4. キーペアは作成または選択せず、SSH接続を使わない構成にします。
+4. キーペアは作成または既存の承認済みキーペアを選択します。
+   キーペアは緊急時の代替接続用です。通常接続はSession Managerを使い、
+   SSHポート22はセキュリティグループで開放しません。
 5. ネットワーク設定で、承認されたVPCとサブネットを選択します。
    - デフォルトVPCが利用できる場合はデフォルトサブネットを使用します。
    - プライベートサブネットを使う場合は、`com.amazonaws.ap-northeast-1.ssm`、
