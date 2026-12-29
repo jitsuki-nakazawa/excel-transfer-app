@@ -1,9 +1,9 @@
 // エントリーポイント：各モジュールを読み込み、画面のイベント配線のみを担当する。
 import { state, byId, appendLog, apiFetch } from "./state.js";
 import { initSectionToggles, updateSectionStatus } from "./sections.js";
-import { PREFIX_TEMPLATE, PREFIX_CONFIG, AI_ANSWER_KEY, saveItem, bytesToBase64, fileStem } from "./storage.js";
+import { PREFIX_TEMPLATE, PREFIX_CONFIG, PREFIX_PREFERENCES, saveItem, listItems, bytesToBase64, fileStem } from "./storage.js";
 import { configFromRows, rowsFromConfig, renderEditor, syncConfig } from "./config-editor.js";
-import { refreshSavedTemplates, refreshSavedConfigs } from "./saved-items.js";
+import { refreshSavedTemplates, refreshSavedConfigs, renderSavedTemplates, renderSavedConfigs } from "./saved-items.js";
 import { copyPrompt, saveAiAnswer, clearAiAnswer, updateResultPreview, syncResultToInput } from "./result-preview.js";
 import {
     refreshUserRegistrationPanel, refreshUsageSummary, clearSignedInUser, trySignIn,
@@ -11,7 +11,58 @@ import {
 } from "./account.js";
 import { openOutputWithoutNavigation, renderTransferDetails, decodeTransferDetails, downloadTransferResult } from "./transfer.js";
 
-const EXPERIMENT_REPORT_URL_SETTING_KEY = "report-transfer-use-experiment-report-url";
+let storageGeneration = 0;
+
+function resetUserData() {
+    storageGeneration++;
+    state.template = null;
+    state.resultData = null;
+    state.resultItems = [];
+    for (const id of ["template", "configFile", "templateName", "templateBase64", "templateSlot", "configSlot", "ai_json"]) {
+        byId(id).value = "";
+    }
+    rowsFromConfig({ single_fields: {}, array_fields: {} });
+    renderEditor();
+    updateResultPreview("");
+    renderSavedTemplates([]);
+    renderSavedConfigs([]);
+    byId("settingExperimentReportUrl").checked = false;
+    byId("useExperimentReportUrlRules").value = "";
+    byId("answerSaveStatus").textContent = "";
+    byId("configSaveStatus").textContent = "";
+    byId("logTableBody").replaceChildren();
+    byId("logArea").textContent = "";
+    updateSectionStatus("template", "未選択");
+    updateSectionStatus("config", "未選択");
+    updateSectionStatus("prompt", "未実施");
+    updateSectionStatus("transfer", "未実施");
+}
+
+async function loadUserData() {
+    resetUserData();
+    const generation = storageGeneration;
+    try {
+        const [templates, configs, preferences] = await Promise.all([
+            listItems(PREFIX_TEMPLATE), listItems(PREFIX_CONFIG), listItems(PREFIX_PREFERENCES),
+        ]);
+        if (generation !== storageGeneration) return;
+        renderSavedTemplates(templates);
+        renderSavedConfigs(configs);
+        const savedAnswer = preferences.find((item) => item.slot === "ai-answer")?.content || "";
+        byId("ai_json").value = savedAnswer;
+        if (savedAnswer) {
+            updateResultPreview(savedAnswer);
+            updateSectionStatus("prompt", "実施済み", "サーバー保存済みAI回答");
+        }
+        const enabled = preferences.find((item) => item.slot === "experiment-report-url")?.content === true;
+        byId("settingExperimentReportUrl").checked = enabled;
+        byId("useExperimentReportUrlRules").value = enabled ? "1" : "";
+    } catch (error) {
+        if (generation !== storageGeneration) return;
+        appendLog(`保存情報の読込エラー: ${error.message}`);
+        alert(`保存情報を読み込めませんでした: ${error.message}`);
+    }
+}
 
 function initSettingsModal() {
     const settingsModal = byId("settingsModal");
@@ -21,10 +72,19 @@ function initSettingsModal() {
         experimentReportCheckbox.checked = enabled;
         experimentReportHiddenInput.value = enabled ? "1" : "";
     };
-    applyExperimentReportSetting(localStorage.getItem(EXPERIMENT_REPORT_URL_SETTING_KEY) === "1");
-    experimentReportCheckbox.addEventListener("change", () => {
-        applyExperimentReportSetting(experimentReportCheckbox.checked);
-        localStorage.setItem(EXPERIMENT_REPORT_URL_SETTING_KEY, experimentReportCheckbox.checked ? "1" : "0");
+    applyExperimentReportSetting(false);
+    experimentReportCheckbox.addEventListener("change", async () => {
+        const enabled = experimentReportCheckbox.checked;
+        experimentReportCheckbox.disabled = true;
+        try {
+            await saveItem(PREFIX_PREFERENCES, "experiment-report-url", enabled);
+            applyExperimentReportSetting(enabled);
+        } catch (error) {
+            applyExperimentReportSetting(!enabled);
+            alert(error.message);
+        } finally {
+            experimentReportCheckbox.disabled = false;
+        }
     });
     const openSettingsModal = () => {
         settingsModal.classList.remove("hidden");
@@ -118,17 +178,21 @@ function initSignIn() {
 function initTemplatePanel() {
     byId("template").addEventListener("change", async (event) => {
         const file = event.target.files[0]; if (!file) return;
-        state.template = { name: file.name, data: bytesToBase64(await file.arrayBuffer()) };
-        byId("templateSlot").value = fileStem(file.name);
-        byId("templateName").value = file.name;
-        await saveItem(PREFIX_TEMPLATE, fileStem(file.name), state.template);
-        await refreshSavedTemplates();
-        appendLog(`Excelテンプレートを読み込み、自動保存しました: ${file.name}`);
-        updateSectionStatus("template", "選択済み", file.name);
+        try {
+            state.template = { name: file.name, data: bytesToBase64(await file.arrayBuffer()) };
+            byId("templateSlot").value = fileStem(file.name);
+            byId("templateName").value = file.name;
+            await saveItem(PREFIX_TEMPLATE, fileStem(file.name), state.template);
+            await refreshSavedTemplates();
+            appendLog(`Excelテンプレートを読み込み、自動保存しました: ${file.name}`);
+            updateSectionStatus("template", "選択済み", file.name);
+        } catch (error) { appendLog(error.message); alert(error.message); }
     });
     byId("saveTemplate").addEventListener("click", async () => {
         if (!state.template) return alert("先にExcelテンプレートを選択してください。");
-        await saveItem(PREFIX_TEMPLATE, byId("templateSlot").value, state.template); await refreshSavedTemplates();
+        try {
+            await saveItem(PREFIX_TEMPLATE, byId("templateSlot").value, state.template); await refreshSavedTemplates();
+        } catch (error) { appendLog(error.message); alert(error.message); }
     });
 }
 
@@ -141,7 +205,7 @@ function initConfigPanel() {
             const name = byId("configSlot").value.trim();
             await saveItem(PREFIX_CONFIG, name, configFromRows());
             await refreshSavedConfigs();
-            status.textContent = `「${name}」をブラウザに保存しました。`;
+            status.textContent = `「${name}」をサーバーに保存しました。`;
         } catch (error) {
             status.textContent = `保存できませんでした: ${error.message}`;
         }
@@ -175,7 +239,7 @@ function initConfigPanel() {
             appendLog(`抽出定義を読み込み、自動保存しました: ${file.name}`);
             updateSectionStatus("config", "選択済み", file.name);
         }
-        catch (_error) { alert("抽出定義JSONを読み込めませんでした。"); }
+        catch (error) { alert(`抽出定義の読込・保存に失敗しました: ${error.message}`); }
     });
     for (const type of ["single", "array"]) document.querySelector(`.add-row[data-type="${type}"]`).addEventListener("click", () => { state.editor[type].push({ key: "", prompt: "" }); renderEditor(); });
     byId("tabSingle").addEventListener("click", () => { state.activeTab = "single"; renderEditor(); });
@@ -186,12 +250,6 @@ function initPromptPanel() {
     byId("copyPrompt").addEventListener("click", copyPrompt);
     byId("saveAiAnswer").addEventListener("click", saveAiAnswer);
     byId("clearAiAnswer").addEventListener("click", clearAiAnswer);
-    const savedAnswer = localStorage.getItem(AI_ANSWER_KEY);
-    if (savedAnswer) {
-        byId("ai_json").value = savedAnswer;
-        updateSectionStatus("prompt", "実施済み", "保存済みAI回答");
-        updateResultPreview(savedAnswer);
-    }
     byId("ai_json").addEventListener("input", () => {
         updateSectionStatus("prompt", byId("ai_json").value.trim() ? "入力済み" : "未実施");
         updateResultPreview(byId("ai_json").value);
@@ -240,13 +298,13 @@ async function init() {
     initSectionToggles();
     initSettingsModal();
     initUsageModal();
-    initSignIn();
     initTemplatePanel();
     initConfigPanel();
     initPromptPanel();
     initTransferForm();
-    await refreshSavedTemplates();
-    await refreshSavedConfigs();
+    document.addEventListener("user-ready", loadUserData);
+    document.addEventListener("user-cleared", resetUserData);
+    initSignIn();
 }
 
 if (document.readyState === "loading") {

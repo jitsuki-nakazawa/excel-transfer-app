@@ -1,11 +1,17 @@
-"""抽出結果からExcelの名前定義セルへの転記処理（URL変換・書き込み本体）。"""
+"""抽出結果からExcelの名前定義セルへの転記処理（URL変換・書き込み本体）。
+
+書き込みはopenpyxlで再保存せず、xlsx(ZIP)内のXMLを直接パッチする。
+openpyxlの再保存は図形・結合セル内部の罫線・ふりがな等を消してしまうため。
+"""
 from __future__ import annotations
 
 import io
+import posixpath
 import re
-from copy import copy
-from pathlib import Path
+import xml.etree.ElementTree as ET
+import zipfile
 from typing import Any
+from xml.sax.saxutils import escape, quoteattr
 
 from openpyxl import load_workbook
 from openpyxl.workbook.defined_name import DefinedName
@@ -124,10 +130,229 @@ def defined_name_map(workbook: Any) -> dict[str, Any]:
     return result
 
 
+SPREADSHEET_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+DOCUMENT_RELATION_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PACKAGE_RELATION_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+HYPERLINK_RELATION_TYPE = DOCUMENT_RELATION_NS + "/hyperlink"
+# CT_Worksheetのスキーマ順でhyperlinksより後に来る要素。hyperlinksブロックの挿入位置の決定に使う。
+TAGS_AFTER_HYPERLINKS = (
+    "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks",
+    "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing",
+    "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst",
+)
+ILLEGAL_XML_CHARS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _column_index(cell_ref: str) -> int:
+    index = 0
+    for letter in re.match(r"[A-Z]+", cell_ref).group(0):
+        index = index * 26 + ord(letter) - 64
+    return index
+
+
+def _cell_xml(cell_ref: str, style: int | None, value: str) -> str:
+    opening = f'<c r="{cell_ref}"' + (f' s="{style}"' if style is not None else "")
+    text = ILLEGAL_XML_CHARS_RE.sub("", str(value).replace("\r\n", "\n").replace("\r", "\n"))
+    if text == "":
+        return opening + "/>"
+    return f'{opening} t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>'
+
+
+def _insert_cell(sheet_xml: str, cell_ref: str, cell_xml: str) -> str:
+    """対象セルがシートXMLに存在しない場合に、行・列順を保って挿入する。"""
+    row_number = int(re.search(r"\d+", cell_ref).group(0))
+    column = _column_index(cell_ref)
+    row_match = re.search(r'<row r="%d"(?:\s[^>]*?)?\s*(/?)>' % row_number, sheet_xml)
+    if row_match:
+        if row_match.group(1) == "/":
+            opening = row_match.group(0)[:-2].rstrip() + ">"
+            return sheet_xml[: row_match.start()] + opening + cell_xml + "</row>" + sheet_xml[row_match.end():]
+        row_end = sheet_xml.index("</row>", row_match.end())
+        insert_at = row_end
+        for cell in re.finditer(r'<c r="([A-Z]+)\d+"', sheet_xml[row_match.end(): row_end]):
+            if _column_index(cell.group(1)) > column:
+                insert_at = row_match.end() + cell.start()
+                break
+        return sheet_xml[:insert_at] + cell_xml + sheet_xml[insert_at:]
+    row_xml = '<row r="%d">%s</row>' % (row_number, cell_xml)
+    for other in re.finditer(r'<row r="(\d+)"', sheet_xml):
+        if int(other.group(1)) > row_number:
+            return sheet_xml[: other.start()] + row_xml + sheet_xml[other.start():]
+    if "<sheetData/>" in sheet_xml:
+        return sheet_xml.replace("<sheetData/>", f"<sheetData>{row_xml}</sheetData>", 1)
+    insert_at = sheet_xml.index("</sheetData>")
+    return sheet_xml[:insert_at] + row_xml + sheet_xml[insert_at:]
+
+
+class XlsxPatcher:
+    """xlsxをZIPレベルで直接編集し、テンプレートの図形・罫線・スタイルを完全に保持する。"""
+
+    def __init__(self, template: bytes) -> None:
+        self._entries: dict[str, bytes] = {}
+        self._order: list[str] = []
+        with zipfile.ZipFile(io.BytesIO(template)) as archive:
+            for name in archive.namelist():
+                self._order.append(name)
+                self._entries[name] = archive.read(name)
+        self._sheet_paths = self._map_sheet_paths()
+        self._link_style_cache: dict[int, int] = {}
+
+    def _map_sheet_paths(self) -> dict[str, str]:
+        relations = ET.fromstring(self._entries["xl/_rels/workbook.xml.rels"])
+        targets: dict[str, str] = {}
+        for relation in relations.iter(f"{{{PACKAGE_RELATION_NS}}}Relationship"):
+            target = relation.get("Target", "")
+            target = target.lstrip("/") if target.startswith("/") else posixpath.normpath("xl/" + target)
+            targets[relation.get("Id", "")] = target
+        workbook = ET.fromstring(self._entries["xl/workbook.xml"])
+        paths: dict[str, str] = {}
+        for sheet in workbook.iter(f"{{{SPREADSHEET_MAIN_NS}}}sheet"):
+            relation_id = sheet.get(f"{{{DOCUMENT_RELATION_NS}}}id", "")
+            if relation_id in targets:
+                paths[sheet.get("name", "")] = targets[relation_id]
+        return paths
+
+    def write_cell(self, sheet_name: str, cell_ref: str, value: str, url: str) -> None:
+        path = self._sheet_paths.get(sheet_name)
+        if path is None or path not in self._entries:
+            raise ValueError(f"転記先シートが見つかりません: {sheet_name}")
+        sheet_xml = self._entries[path].decode("utf-8")
+        # 属性部は最短一致にして自己閉鎖タグの「/」を属性として誤食いしないようにする
+        # （誤食いすると「>...</c>」分岐が後続セルまで巻き込んで消してしまう）。
+        open_match = re.search(r'<c r="%s"(?:\s[^>]*?)?\s*(/?)>' % re.escape(cell_ref), sheet_xml)
+        cell_span: tuple[int, int] | None = None
+        style: int | None = None
+        if open_match:
+            if open_match.group(1) == "/":
+                cell_span = open_match.span()
+            else:
+                cell_span = (open_match.start(), sheet_xml.index("</c>", open_match.end()) + len("</c>"))
+            style_match = re.search(r'\bs="(\d+)"', open_match.group(0))
+            if style_match:
+                style = int(style_match.group(1))
+        if url:
+            style = self._link_style(style or 0)
+        cell_xml = _cell_xml(cell_ref, style, value)
+        if cell_span:
+            sheet_xml = sheet_xml[: cell_span[0]] + cell_xml + sheet_xml[cell_span[1]:]
+        else:
+            sheet_xml = _insert_cell(sheet_xml, cell_ref, cell_xml)
+        sheet_xml = self._remove_hyperlink(sheet_xml, cell_ref)
+        if url:
+            sheet_xml = self._add_hyperlink(path, sheet_xml, cell_ref, url)
+        self._entries[path] = sheet_xml.encode("utf-8")
+
+    @staticmethod
+    def _remove_hyperlink(sheet_xml: str, cell_ref: str) -> str:
+        sheet_xml = re.sub(
+            r'<hyperlink\b(?=[^>]*\bref="%s")[^>]*(?:/>|>.*?</hyperlink>)' % re.escape(cell_ref),
+            "", sheet_xml, flags=re.S,
+        )
+        return re.sub(r"<hyperlinks>\s*</hyperlinks>", "", sheet_xml)
+
+    def _add_hyperlink(self, sheet_path: str, sheet_xml: str, cell_ref: str, url: str) -> str:
+        relation_id = self._add_relationship(sheet_path, HYPERLINK_RELATION_TYPE, url)
+        element = f'<hyperlink ref="{cell_ref}" r:id="{relation_id}"/>'
+        if "</hyperlinks>" in sheet_xml:
+            sheet_xml = sheet_xml.replace("</hyperlinks>", element + "</hyperlinks>", 1)
+        else:
+            block = f"<hyperlinks>{element}</hyperlinks>"
+            insert_at = sheet_xml.rindex("</worksheet>")
+            for tag in TAGS_AFTER_HYPERLINKS:
+                tag_match = re.search(r"<%s[\s/>]" % tag, sheet_xml)
+                if tag_match and tag_match.start() < insert_at:
+                    insert_at = tag_match.start()
+            sheet_xml = sheet_xml[:insert_at] + block + sheet_xml[insert_at:]
+        root_end = sheet_xml.index(">", sheet_xml.index("<worksheet"))
+        if "xmlns:r=" not in sheet_xml[:root_end]:
+            sheet_xml = sheet_xml.replace("<worksheet", f'<worksheet xmlns:r="{DOCUMENT_RELATION_NS}"', 1)
+        return sheet_xml
+
+    def _add_relationship(self, sheet_path: str, relation_type: str, target: str) -> str:
+        rels_path = posixpath.join(posixpath.dirname(sheet_path), "_rels", posixpath.basename(sheet_path) + ".rels")
+        if rels_path in self._entries:
+            rels_xml = self._entries[rels_path].decode("utf-8")
+        else:
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<Relationships xmlns="{PACKAGE_RELATION_NS}"></Relationships>'
+            )
+            self._order.append(rels_path)
+        used_ids = {int(number) for number in re.findall(r'Id="rId(\d+)"', rels_xml)}
+        relation_id = "rId%d" % (max(used_ids, default=0) + 1)
+        element = f'<Relationship Id="{relation_id}" Type="{relation_type}" Target={quoteattr(target)} TargetMode="External"/>'
+        if "</Relationships>" in rels_xml:
+            rels_xml = rels_xml.replace("</Relationships>", element + "</Relationships>", 1)
+        else:
+            rels_xml = re.sub(r"<Relationships([^>]*)/>", lambda m: f"<Relationships{m.group(1)}>{element}</Relationships>", rels_xml, count=1)
+        self._entries[rels_path] = rels_xml.encode("utf-8")
+        return relation_id
+
+    def _link_style(self, base_style: int) -> int:
+        """基のセル書式を複製し、フォントだけ下線付き青字に替えたスタイルを styles.xml に追加する。"""
+        if base_style in self._link_style_cache:
+            return self._link_style_cache[base_style]
+        styles = self._entries["xl/styles.xml"].decode("utf-8")
+        xfs_match = re.search(r"<cellXfs(?:\s[^>]*)?>(.*?)</cellXfs>", styles, re.S)
+        if not xfs_match:
+            raise ValueError("styles.xmlのcellXfsを解析できません")
+        xf_list = re.findall(r"<xf(?:\s[^>]*)?(?:/>|>.*?</xf>)", xfs_match.group(1), re.S)
+        base_xf = xf_list[base_style] if base_style < len(xf_list) else xf_list[0]
+        font_match = re.search(r'\bfontId="(\d+)"', base_xf.split(">", 1)[0])
+        font_id = int(font_match.group(1)) if font_match else 0
+        fonts_match = re.search(r"<fonts(?:\s[^>]*)?>(.*?)</fonts>", styles, re.S)
+        font_list = re.findall(r"<font\s*/>|<font(?:\s[^>]*)?>.*?</font>", fonts_match.group(1), re.S) if fonts_match else []
+        base_font = font_list[font_id] if font_id < len(font_list) else "<font/>"
+        new_font = re.sub(r"<u(?:\s[^>]*)?/>|<color(?:\s[^>]*)?/>", "", base_font)
+        link_parts = '<u/><color rgb="000563C1"/>'
+        if new_font.endswith("/>"):
+            new_font = new_font[:-2].rstrip() + ">" + link_parts + "</font>"
+        else:
+            new_font = new_font.replace(">", ">" + link_parts, 1)
+        new_font_id = len(font_list)
+        styles = self._append_styles_element(styles, "fonts", new_font)
+        head, closing, tail = base_xf.partition(">")
+        if 'fontId="' in head:
+            head = re.sub(r'fontId="\d+"', f'fontId="{new_font_id}"', head)
+        else:
+            head = head.replace("<xf", f'<xf fontId="{new_font_id}"', 1)
+        if 'applyFont="' in head:
+            head = re.sub(r'applyFont="[^"]*"', 'applyFont="1"', head)
+        elif head.endswith("/"):
+            head = head[:-1] + ' applyFont="1"/'
+        else:
+            head += ' applyFont="1"'
+        new_style = len(xf_list)
+        styles = self._append_styles_element(styles, "cellXfs", head + closing + tail)
+        self._entries["xl/styles.xml"] = styles.encode("utf-8")
+        self._link_style_cache[base_style] = new_style
+        return new_style
+
+    @staticmethod
+    def _append_styles_element(styles: str, container: str, element: str) -> str:
+        opening_match = re.search(r"<%s(\s[^>]*)?>" % container, styles)
+        if not opening_match:
+            raise ValueError(f"styles.xmlの{container}を解析できません")
+        opening = opening_match.group(0)
+        count_match = re.search(r'count="(\d+)"', opening)
+        if count_match:
+            opening = opening.replace(count_match.group(0), 'count="%d"' % (int(count_match.group(1)) + 1), 1)
+            styles = styles[: opening_match.start()] + opening + styles[opening_match.end():]
+        return styles.replace(f"</{container}>", element + f"</{container}>", 1)
+
+    def to_bytes(self) -> bytes:
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in self._order:
+                archive.writestr(name, self._entries[name])
+        return output.getvalue()
+
+
 def write_named_ranges(template: bytes, filename: str, operations: list[dict[str, str]]) -> tuple[bytes, dict[str, int], list[dict[str, str]], list[dict[str, str]]]:
-    keep_vba = Path(filename).suffix.lower() == ".xlsm"
-    workbook = load_workbook(io.BytesIO(template), keep_vba=keep_vba)
+    # openpyxlは名前定義の解決（読み取り）のみに使い、書き込みはXlsxPatcherでXMLを直接編集する。
+    workbook = load_workbook(io.BytesIO(template))
     names = defined_name_map(workbook)
+    patcher = XlsxPatcher(template)
     counts = {"success": 0, "fail": 0}
     errors: list[dict[str, str]] = []
     details: list[dict[str, str]] = []
@@ -147,16 +372,8 @@ def write_named_ranges(template: bytes, filename: str, operations: list[dict[str
             if not destinations:
                 raise ValueError("名前定義の参照先を解決できません")
             sheet_name, cell_ref = destinations[0]
-            cell = workbook[sheet_name][cell_ref.replace("$", "")]
-            cell.value = operation["value"]
-            if operation["url"]:
-                cell.hyperlink = operation["url"]
-                font = copy(cell.font)
-                font.color = "0563C1"
-                font.underline = "single"
-                cell.font = font
-            else:
-                cell.hyperlink = None
+            cell_ref = cell_ref.replace("$", "").split(":")[0]
+            patcher.write_cell(sheet_name, cell_ref, operation["value"], operation["url"])
             counts["success"] += 1
             details.append({"name": operation["name"], "status": "success", "value": operation["value"]})
         except Exception as exc:
@@ -165,8 +382,5 @@ def write_named_ranges(template: bytes, filename: str, operations: list[dict[str
             if len(errors) < 30:
                 errors.append({"name": operation["name"], "reason": str(exc)})
 
-    output = io.BytesIO()
-    workbook.save(output)
     workbook.close()
-    output.seek(0)
-    return output.read(), counts, errors, details
+    return patcher.to_bytes(), counts, errors, details

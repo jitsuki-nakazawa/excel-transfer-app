@@ -1,6 +1,6 @@
 // AI回答JSONのプレビュー・タグ編集（ドラッグ&ドロップでの並べ替え含む）。
 import { state, byId, appendLog } from "./state.js";
-import { AI_ANSWER_KEY } from "./storage.js";
+import { PREFIX_PREFERENCES, saveItem } from "./storage.js";
 import { openSection } from "./sections.js";
 
 export function copyPrompt() {
@@ -32,23 +32,32 @@ export function copyPrompt() {
     }
 }
 
-export function saveAiAnswer() {
+export async function saveAiAnswer() {
     const value = byId("ai_json").value.trim();
     if (!value) {
         byId("answerSaveStatus").textContent = "AI回答を入力してください。";
         return;
     }
-    localStorage.setItem(AI_ANSWER_KEY, value);
-    byId("answerSaveStatus").textContent = "保存しました。";
-    appendLog(`AI回答JSONを保存しました（${value.length}文字）。`);
+    try {
+        await saveItem(PREFIX_PREFERENCES, "ai-answer", value);
+        byId("answerSaveStatus").textContent = "サーバーに保存しました。";
+        appendLog(`AI回答JSONを保存しました（${value.length}文字）。`);
+    } catch (error) {
+        byId("answerSaveStatus").textContent = error.message;
+    }
 }
 
-export function clearAiAnswer() {
+export async function clearAiAnswer() {
+    try {
+        await saveItem(PREFIX_PREFERENCES, "ai-answer", "");
+    } catch (error) {
+        byId("answerSaveStatus").textContent = error.message;
+        return;
+    }
     byId("ai_json").value = "";
     state.resultData = null;
     state.resultItems = [];
     renderResultPreview();
-    localStorage.removeItem(AI_ANSWER_KEY);
     byId("answerSaveStatus").textContent = "クリアしました。";
     appendLog("AI回答入力欄をクリアしました。");
 }
@@ -142,18 +151,41 @@ export function renderResultPreview() {
     });
 }
 
+function configuredResultType(name) {
+    const matches = (rows) => rows.some((row) => row.key.trim() === name);
+    if (matches(state.editor.array)) return "複";
+    if (matches(state.editor.single)) return "単";
+    return null;
+}
+
+// 単複は抽出定義（設定）の分類を最優先し、未定義の項目は値が配列かどうかで判定する（サーバー側と同じ規則）。
+function resolveResultType(name, sourceIsArray) {
+    return configuredResultType(name) || (sourceIsArray ? "複" : "単");
+}
+
+export function refreshResultTypes() {
+    let changed = false;
+    for (const item of state.resultItems) {
+        const type = resolveResultType(item.name, item.sourceIsArray);
+        if (type !== item.type) { item.type = type; changed = true; }
+    }
+    if (changed) renderResultPreview();
+}
+
 export function updateResultPreview(raw) {
     try {
         const data = parseAiResult(raw);
         state.resultData = data;
         const hasGroups = Object.keys(data.single_fields || {}).length || Object.keys(data.array_fields || {}).length;
-        const grouped = hasGroups
-            ? [
-                ...Object.entries(data.single_fields || {}).map(([name, value]) => ({ name, value, type: "単" })),
-                ...Object.entries(data.array_fields || {}).map(([name, value]) => ({ name, value, type: "複" }))
-            ]
-            : Object.entries(data).map(([name, value]) => ({ name, value, type: "単" }));
-        state.resultItems = grouped.map((item) => ({ name: item.name, type: item.type, tags: resultTags(item.value) }));
+        const entries = hasGroups
+            ? [...Object.entries(data.single_fields || {}), ...Object.entries(data.array_fields || {})]
+            : Object.entries(data);
+        state.resultItems = entries.map(([name, value]) => ({
+            name,
+            sourceIsArray: Array.isArray(value),
+            type: resolveResultType(name, Array.isArray(value)),
+            tags: resultTags(value),
+        }));
         // AI回答の解析に成功したら、次の作業先である手修正タブを自動的に開く。
         if (state.resultItems.length) openSection("result-section-body");
     } catch (_error) { state.resultItems = []; }

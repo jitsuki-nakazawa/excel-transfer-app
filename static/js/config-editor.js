@@ -1,5 +1,6 @@
 // 抽出定義エディタ（single_fields / array_fields のテーブル編集とプロンプト生成）。
 import { state, byId } from "./state.js";
+import { refreshResultTypes } from "./result-preview.js";
 
 export function configFromRows() {
     const result = { single_fields: {}, array_fields: {} };
@@ -31,6 +32,8 @@ export function buildPrompt(config) {
 export function syncConfig() {
     byId("config_json").value = JSON.stringify(configFromRows(), null, 2);
     byId("promptPreview").value = buildPrompt(configFromRows());
+    // 抽出定義の単複分類が変わったら、抽出結果プレビューのラベルも追従させる。
+    refreshResultTypes();
 }
 
 export function renderEditor() {

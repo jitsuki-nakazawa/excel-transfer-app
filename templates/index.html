@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta name="app-root" content="{{ url_for('index') }}">
     <title>Excel転記ツール</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
@@ -49,7 +50,7 @@
                         <label class="file-picker" for="configFile" aria-label="抽出定義JSON">
                             <input id="configFile" type="file" accept=".json">
                         </label>
-                        <p class="field-note">この定義をブラウザ保存する（任意）</p>
+                        <p class="field-note">この定義を自分のサーバー保存領域に保存する（任意）</p>
                         <div class="template-save-row">
                             <input id="configSlot" type="text" placeholder="保存名（例：標準定義）">
                             <button id="saveConfig" class="btn btn-secondary" type="button">保存</button>
@@ -57,7 +58,7 @@
                         <p id="configSaveStatus" class="field-note" role="status" aria-live="polite"></p>
                     </div>
                     <div class="template-select-col">
-                        <h3>ブラウザ保存データから選択</h3>
+                        <h3>自分のサーバー保存データから選択</h3>
                         <div id="configSavedList" class="saved-list saved-list-bordered" aria-live="polite"></div>
                     </div>
                 </div>
@@ -161,14 +162,14 @@
                             <label class="file-picker" for="template" aria-label="Excelファイル">
                                 <input id="template" name="template" type="file" accept=".xlsx,.xlsm">
                             </label>
-                            <p class="field-note">このファイルをブラウザ保存する（任意）</p>
+                            <p class="field-note">このファイルを自分のサーバー保存領域に保存する（任意・18MB以下）</p>
                             <div class="template-save-row">
                                 <input id="templateSlot" type="text" placeholder="保存名（例：標準テンプレート）">
                                 <button id="saveTemplate" class="btn btn-secondary" type="button">保存</button>
                             </div>
                         </div>
                         <div class="template-select-col">
-                            <h3>ブラウザ保存データから選択</h3>
+                            <h3>自分のサーバー保存データから選択</h3>
                             <div id="templateSavedList" class="saved-list saved-list-bordered" aria-live="polite"></div>
                         </div>
                     </div>
@@ -206,7 +207,7 @@
                 <input id="settingExperimentReportUrl" type="checkbox">
                 <span>実験報告書向けのURL自動付与を使う</span>
             </label>
-            <p class="modal-help">このURL自動付与は、一部CS実製品の文書番号・特許出願番号の書式にのみ対応した専用処理です。対象外の業務ではオフのままご利用ください。この設定はこのブラウザに保存されます。</p>
+            <p class="modal-help">このURL自動付与は、一部CS実製品の文書番号・特許出願番号の書式にのみ対応した専用処理です。対象外の業務ではオフのままご利用ください。この設定はサーバーに利用者ごとに保存されます。</p>
 
             <hr class="modal-divider">
             <h3 class="modal-section-title">利用者情報登録</h3>

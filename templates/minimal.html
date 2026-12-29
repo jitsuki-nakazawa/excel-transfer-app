@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Excel転記ツール 検証版</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='minimal.css') }}">
+    <script type="module" src="{{ url_for('static', filename='js/minimal.js') }}"></script>
+</head>
+<body>
+<main>
+    <h1>Excel転記ツール 検証版</h1>
+    <p>認証・保存機能はありません。ダミーデータのみを使用してください。</p>
+    <form id="transfer-form" action="{{ url_for('transfer') }}">
+        <section>
+            <h2>1. 抽出定義</h2>
+            <label for="config-file">抽出定義JSON</label>
+            <input id="config-file" type="file" accept=".json,application/json" required>
+            <p>抽出項目と条件を記載したJSONを選択してください。</p>
+        </section>
+        <section>
+            <h2>2. Bedrockで抽出</h2>
+            <label for="source">抽出元資料（PDF / .xlsx / .xlsm、4.5MB以下）</label>
+            <input id="source" type="file" accept=".pdf,.xlsx,.xlsm">
+            <p>「AI抽出」を押すと、資料と抽出定義をAmazon Bedrockに送信し、料金が発生します。ダミーデータのみ使用してください。</p>
+            <button type="button" id="extract">AI抽出</button>
+            <p>Excelはセル値のみを読み取ります。図形・画像や未計算の数式結果は対象外です。</p>
+            <label for="answer-file">回答JSONファイル（任意）</label>
+            <input id="answer-file" type="file" accept=".json,application/json">
+            <label for="answer">抽出結果JSON（確認・修正可）</label>
+            <textarea id="answer" rows="10" required></textarea>
+        </section>
+        <section>
+            <h2>3. Excel転記</h2>
+            <label for="template">Excelテンプレート（.xlsx / .xlsm）</label>
+            <input id="template" name="template" type="file" accept=".xlsx,.xlsm" required>
+            <button type="submit" id="submit">転記してダウンロード</button>
+        </section>
+    </form>
+    <section>
+        <h2>転記結果</h2>
+        <p id="status" role="status" aria-live="polite">まだ実行していません。</p>
+        <ul id="details"></ul>
+    </section>
+</main>
+</body>
+</html>

@@ -4,6 +4,11 @@ import { PREFIX_TEMPLATE, PREFIX_CONFIG, listItems, deleteItem, renameItem } fro
 import { rowsFromConfig, renderEditor } from "./config-editor.js";
 import { updateSectionStatus } from "./sections.js";
 
+async function modifySavedItem(operation) {
+    try { await operation(); }
+    catch (error) { appendLog(error.message); alert(error.message); }
+}
+
 export function renderSavedTemplates(items) {
     const target = byId("templateSavedList");
     target.innerHTML = items.length ? "" : "<p class=field-note>保存済みテンプレートなし</p>";
@@ -18,9 +23,9 @@ export function renderSavedTemplates(items) {
             appendLog(`保存済みExcelテンプレートを選択しました: ${item.slot}`);
         });
         const rename = document.createElement("button"); rename.type = "button"; rename.className = "btn-mini"; rename.textContent = "名前変更";
-        rename.addEventListener("click", async () => { const next = prompt("新しい保存名", item.slot); if (next) { await renameItem(PREFIX_TEMPLATE, item.slot, next); await refreshSavedTemplates(); } });
+        rename.addEventListener("click", () => modifySavedItem(async () => { const next = prompt("新しい保存名", item.slot); if (next) { await renameItem(PREFIX_TEMPLATE, item.slot, next); await refreshSavedTemplates(); } }));
         const remove = document.createElement("button"); remove.type = "button"; remove.className = "btn-mini btn-mini-danger"; remove.textContent = "削除";
-        remove.addEventListener("click", async () => { await deleteItem(PREFIX_TEMPLATE, item.slot); renderSavedTemplates(await listItems(PREFIX_TEMPLATE)); });
+        remove.addEventListener("click", () => modifySavedItem(async () => { await deleteItem(PREFIX_TEMPLATE, item.slot); await refreshSavedTemplates(); }));
         row.append(select, rename, remove); target.appendChild(row);
     }
 }
@@ -39,9 +44,9 @@ export function renderSavedConfigs(items) {
             updateSectionStatus("config", "選択済み", item.slot);
         });
         const rename = document.createElement("button"); rename.type = "button"; rename.className = "btn-mini"; rename.textContent = "名前変更";
-        rename.addEventListener("click", async () => { const next = prompt("新しい保存名", item.slot); if (next) { await renameItem(PREFIX_CONFIG, item.slot, next); await refreshSavedConfigs(); } });
+        rename.addEventListener("click", () => modifySavedItem(async () => { const next = prompt("新しい保存名", item.slot); if (next) { await renameItem(PREFIX_CONFIG, item.slot, next); await refreshSavedConfigs(); } }));
         const remove = document.createElement("button"); remove.type = "button"; remove.className = "btn-mini btn-mini-danger"; remove.textContent = "削除";
-        remove.addEventListener("click", async () => { await deleteItem(PREFIX_CONFIG, item.slot); renderSavedConfigs(await listItems(PREFIX_CONFIG)); });
+        remove.addEventListener("click", () => modifySavedItem(async () => { await deleteItem(PREFIX_CONFIG, item.slot); await refreshSavedConfigs(); }));
         row.append(select, rename, remove); target.appendChild(row);
     }
 }

@@ -10,6 +10,9 @@ export const state = {
 export const byId = (id) => document.getElementById(id);
 
 export async function apiFetch(url, options = {}) {
+    if (typeof url === "string" && url.startsWith("/api/")) {
+        url = document.querySelector('meta[name="app-root"]').content + url.slice(1);
+    }
     const headers = new Headers(options.headers);
     if ((options.method || "GET").toUpperCase() === "POST") {
         headers.set("X-CSRF-Token", document.querySelector('meta[name="csrf-token"]').content);

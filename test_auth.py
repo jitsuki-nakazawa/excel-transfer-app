@@ -273,6 +273,105 @@ def test_iis_launch_flags_and_rewrite_configuration():
     assert rules[2].find("action").get("url") == "http://127.0.0.1:5101/{R:1}"
 
 
+def test_shared_iis_http_prefix_end_to_end(users, monkeypatch):
+    import http.cookiejar
+    import re
+    import threading
+    import urllib.parse
+    import urllib.request
+    from waitress import create_server
+
+    monkeypatch.setitem(app.config, "ALLOW_INSECURE_HTTP", True)
+    monkeypatch.setitem(app.config, "SESSION_COOKIE_PATH", "/excel-transfer/")
+    monkeypatch.setattr(ad_auth, "authenticate", lambda system_id, password: "U0012345")
+    monkeypatch.setattr(db, "record_usage", lambda system_id: None)
+    server = create_server(app, host="127.0.0.1", port=0, url_prefix="/excel-transfer")
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    root = f"http://127.0.0.1:{server.effective_port}/excel-transfer/"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar)
+    )
+
+    def post(path, data):
+        request = urllib.request.Request(
+            root + path, data=urllib.parse.urlencode(data).encode(),
+            headers={"X-CSRF-Token": token},
+        )
+        return opener.open(request, timeout=5)
+
+    try:
+        with opener.open(root, timeout=5) as response:
+            html = response.read().decode()
+        assert 'name="app-root" content="/excel-transfer/"' in html
+        assert 'action="/excel-transfer/transfer"' in html
+        assert 'src="/excel-transfer/static/js/app.js"' in html
+        token = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)
+        assert any(cookie.name == "excel_transfer_session" and cookie.path == "/excel-transfer/" for cookie in jar)
+        with opener.open(root + "static/js/state.js", timeout=5) as response:
+            assert response.status == 200
+        with post("api/sign-in", {"system_id": "U0012345", "password": "test-password"}) as response:
+            assert json.load(response)["user"] == users["U0012345"]
+        with opener.open(root + "api/session", timeout=5) as response:
+            assert json.load(response)["system_id"] == "U0012345"
+        import base64
+        with post("transfer", {
+            "template_base64": base64.b64encode(make_template()).decode(),
+            "template_name": "template.xlsx",
+            "ai_json": '{"single_fields":{"案件名":"prefix test"}}',
+        }) as response:
+            assert response.status == 200
+            assert response.read().startswith(b"PK")
+        with post("api/sign-out", {}) as response:
+            assert json.load(response)["ok"]
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+
+def test_shared_iis_http_rules_and_launch(monkeypatch):
+    import waitress
+    import run_iis_http_test
+
+    base = Path(__file__).resolve().parent
+    launcher = (base / "run_iis_http_test.bat").read_text()
+    assert '".venv\\Scripts\\python.exe" run_iis_http_test.py' in launcher
+    calls = []
+    monkeypatch.setattr(waitress, "serve", lambda application, **options: calls.append((application, options)))
+    for key in ("ALLOW_INSECURE_HTTP", "SESSION_HTTPS_ONLY", "APP_URL_PREFIX"):
+        monkeypatch.setenv(key, "")
+    run_iis_http_test.main()
+    import os
+    assert os.environ["ALLOW_INSECURE_HTTP"] == "true"
+    assert os.environ["SESSION_HTTPS_ONLY"] == "false"
+    assert os.environ["APP_URL_PREFIX"] == "/excel-transfer"
+    assert calls[0][0] is app
+    settings = Adjustments(**calls[0][1])
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 15101
+    assert settings.url_prefix == "/excel-transfer"
+    assert settings.trusted_proxy is None
+    rules = ET.parse(base / "deploy" / "iis" / "shared-http-rules.xml").getroot()
+    assert rules[0].find("match").get("url") == "^excel-transfer$"
+    assert rules[1].find("match").get("url") == "^excel-transfer/(.*)$"
+    assert rules[1].find("action").get("url") == "http://127.0.0.1:15101/excel-transfer/{R:1}"
+
+
+def test_legacy_iis_redirect_discards_path_and_query():
+    base = Path(__file__).resolve().parent
+    config = ET.parse(base / "deploy" / "iis" / "legacy" / "web.config")
+    rules = config.find("./system.webServer/rewrite/rules")
+    assert rules[0].tag == "clear"
+    rule = rules.find("rule")
+    assert rule.find("match").get("url") == ".*"
+    action = rule.find("action")
+    assert action.get("type") == "Redirect"
+    assert action.get("redirectType") == "Found"
+    assert action.get("appendQueryString") == "false"
+    assert action.get("url") == "http://10.168.122.60/excel-transfer/"
+
+
 @pytest.mark.parametrize("system_id,password", [
     ("", "password"), ("user@domain", "password"), ("domain\\user", "password"),
     ("user name", "password"), ("user", ""), ("user", "bad\x00value"),

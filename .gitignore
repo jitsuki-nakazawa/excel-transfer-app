@@ -9,3 +9,4 @@ __pycache__/
 *.mdb
 .session_secret
 .pytest_cache/
+appmonitor.json/

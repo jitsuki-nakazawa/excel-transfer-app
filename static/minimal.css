@@ -1,0 +1,9 @@
+body { margin: 0; background: #f3f5f8; color: #172338; font-family: sans-serif; line-height: 1.6; }
+main { max-width: 860px; margin: auto; padding: 1rem; }
+section { background: white; border: 1px solid #d5dce5; border-radius: 8px; padding: 1rem 1.5rem; margin: 1rem 0; }
+h1 { margin-bottom: 0; }
+h2 { font-size: 1.15rem; }
+label { display: block; font-weight: bold; margin-top: 1rem; }
+textarea { display: block; box-sizing: border-box; width: 100%; margin: .4rem 0; font: inherit; }
+button { margin-top: .75rem; padding: .5rem 1rem; cursor: pointer; }
+button:disabled { cursor: wait; }

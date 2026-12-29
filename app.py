@@ -12,6 +12,7 @@ from werkzeug.utils import secure_filename
 
 import db
 import ad_auth
+import user_storage
 from ai_json_utils import normalize_config, normalize_main_data, parse_json_input
 from excel_transfer import build_operations, write_named_ranges
 
@@ -34,6 +35,8 @@ else:
 if len(app.secret_key) < 32:
     raise RuntimeError("SESSION_SECRET must contain at least 32 characters.")
 app.config.update(
+    SESSION_COOKIE_NAME="excel_transfer_session",
+    SESSION_COOKIE_PATH=os.environ.get("APP_URL_PREFIX", "").rstrip("/") + "/",
     ALLOW_INSECURE_HTTP=os.environ.get("ALLOW_INSECURE_HTTP", "false").lower() == "true",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -41,6 +44,7 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
     SESSION_REFRESH_EACH_REQUEST=False,
 )
+db.postgres_enabled()
 if app.config["ALLOW_INSECURE_HTTP"]:
     if app.config["SESSION_COOKIE_SECURE"]:
         raise RuntimeError("HTTP test mode cannot be combined with SESSION_HTTPS_ONLY=true.")
@@ -158,6 +162,77 @@ def api_list_users():
     return jsonify({"ok": True, "users": [g.user] if g.user else []})
 
 
+@app.get("/api/saved-items")
+def api_saved_items():
+    try:
+        items = user_storage.list_items(session["ad_system_id"], request.args.get("prefix", ""))
+        return jsonify({"ok": True, "items": items})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except user_storage.S3CleanupPendingError as exc:
+        app.logger.error("%s", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 503
+    except Exception:
+        app.logger.exception("Failed to load saved items")
+        return jsonify({"ok": False, "error": "保存情報を取得できません。管理者にお問い合わせください。"}), 503
+
+
+@app.post("/api/saved-items")
+def api_modify_saved_items():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "保存情報はJSONオブジェクトで指定してください。"}), 400
+    kind = payload.get("prefix")
+    slot = payload.get("slot")
+    if not isinstance(kind, str) or not isinstance(slot, str):
+        return jsonify({"ok": False, "error": "保存対象の種類と保存名を指定してください。"}), 400
+    try:
+        action = payload.get("action")
+        owner = session["ad_system_id"]
+        if action == "save":
+            content = payload.get("content")
+            if kind == "template:":
+                if (
+                    not isinstance(content, dict)
+                    or not isinstance(content.get("name"), str)
+                    or Path(content["name"]).suffix.lower() not in ALLOWED_TEMPLATE_EXTENSIONS
+                    or not isinstance(content.get("data"), str)
+                ):
+                    raise ValueError("Excelテンプレートの保存形式が不正です。")
+                try:
+                    decoded = base64.b64decode(content["data"], validate=True)
+                except (ValueError, base64.binascii.Error):
+                    raise ValueError("Excelテンプレートのデータが不正です。") from None
+                if not decoded or len(decoded) > 18 * 1024 * 1024:
+                    raise ValueError("保存するExcelテンプレートは18MB以下の空でないファイルにしてください。")
+            elif kind == "config:":
+                if not isinstance(content, dict):
+                    raise ValueError("抽出定義はJSONオブジェクトで指定してください。")
+            elif kind == "preferences:":
+                if slot not in {"ai-answer", "experiment-report-url"}:
+                    raise ValueError("設定項目が不正です。")
+                if slot == "ai-answer" and (not isinstance(content, str) or len(content) > 2_000_000):
+                    raise ValueError("保存するAI回答は200万文字以下の文字列で指定してください。")
+                if slot == "experiment-report-url" and not isinstance(content, bool):
+                    raise ValueError("URL設定は真偽値で指定してください。")
+            user_storage.save_item(owner, kind, slot, content)
+        elif action == "delete":
+            user_storage.delete_item(owner, kind, slot)
+        elif action == "rename" and kind in {"template:", "config:"}:
+            user_storage.rename_item(owner, kind, slot, payload.get("newSlot"))
+        else:
+            raise ValueError("保存情報の操作が不正です。")
+        return jsonify({"ok": True})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except user_storage.S3CleanupPendingError as exc:
+        app.logger.error("%s", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 503
+    except Exception:
+        app.logger.exception("Failed to modify saved items")
+        return jsonify({"ok": False, "error": "保存情報の変更に失敗しました。再読込して内容を確認してください。"}), 503
+
+
 @app.post("/api/users")
 def api_add_user():
     if g.user is not None:
@@ -263,6 +338,8 @@ def open_output_folder():
 
 @app.errorhandler(413)
 def request_entity_too_large(_error):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "保存リクエストは25MB以下にしてください。"}), 413
     flash("ファイルサイズは25MB以下にしてください。", "error")
     return redirect(url_for("index"))
 

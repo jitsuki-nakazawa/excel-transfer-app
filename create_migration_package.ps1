@@ -15,6 +15,7 @@
 param(
     [string]$Destination = "$PSScriptRoot\..",
     [switch]$IncludeUsageData,
+    [switch]$IncludeSavedItems,
     [switch]$IncludeOutputFiles
 )
 
@@ -58,6 +59,15 @@ if (-not $IncludeUsageData) {
     if (Test-Path $stagedDb) {
         Remove-Item $stagedDb -Force
         Write-Host "data\users.accdb（利用者DB）を除外しました。新PCの初回起動時に自動再作成されます。"
+    }
+}
+
+if (-not $IncludeSavedItems) {
+    foreach ($name in @('saved_items.sqlite3', 'saved_items.sqlite3-journal', 'saved_items.sqlite3-wal', 'saved_items.sqlite3-shm')) {
+        $stagedItems = Join-Path $stagingDir "data\$name"
+        if (Test-Path -LiteralPath $stagedItems) {
+            Remove-Item -LiteralPath $stagedItems -Force
+        }
     }
 }
 

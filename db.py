@@ -5,13 +5,12 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
-
-import pyodbc
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "data" / "users.accdb"
@@ -29,21 +28,84 @@ def _connection_string(path: Path) -> str:
     return f"Driver={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={path};"
 
 
+def postgres_enabled() -> bool:
+    mode = os.environ.get("EXCEL_TRANSFER_STORAGE_MODE", "local").strip().lower()
+    has_database = bool(os.environ.get("EXCEL_TRANSFER_DATABASE_URL"))
+    has_bucket = bool(os.environ.get("EXCEL_TRANSFER_S3_BUCKET"))
+    if mode == "aws":
+        if not has_database or not has_bucket:
+            raise RuntimeError(
+                "AWS保存モードにはEXCEL_TRANSFER_DATABASE_URLとEXCEL_TRANSFER_S3_BUCKETの両方が必要です。"
+            )
+        return True
+    if mode != "local":
+        raise RuntimeError("EXCEL_TRANSFER_STORAGE_MODEはlocalまたはawsを指定してください。")
+    if has_database or has_bucket:
+        raise RuntimeError(
+            "AWS保存先の環境変数を設定する場合はEXCEL_TRANSFER_STORAGE_MODE=awsが必要です。"
+        )
+    return False
+
+
+def connect_postgres(*, row_factory=None, autocommit: bool = True) -> Any:
+    import psycopg
+    from psycopg.rows import namedtuple_row
+
+    options = {
+        "connect_timeout": 10,
+        "row_factory": row_factory or namedtuple_row,
+        "autocommit": autocommit,
+        "sslmode": os.environ.get("EXCEL_TRANSFER_DATABASE_SSLMODE", "verify-full"),
+    }
+    sslrootcert = os.environ.get("EXCEL_TRANSFER_DATABASE_SSLROOTCERT")
+    if sslrootcert:
+        options["sslrootcert"] = sslrootcert
+    return psycopg.connect(os.environ["EXCEL_TRANSFER_DATABASE_URL"], **options)
+
+
+def _execute(cursor, query: str, *parameters):
+    if postgres_enabled():
+        return cursor.execute(query.replace("?", "%s"), parameters)
+    return cursor.execute(query, *parameters)
+
+
+def _current_time() -> datetime:
+    return datetime.now(timezone.utc) if postgres_enabled() else datetime.now()
+
+
+def _load_pyodbc():
+    try:
+        import pyodbc
+    except ImportError as exc:
+        raise RuntimeError(
+            "ローカルAccess保存にはpyodbcとMicrosoft Access Database Engineが必要です。"
+        ) from exc
+    return pyodbc
+
+
 def _escape_jet_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def _sync_department_master(conn: pyodbc.Connection) -> None:
+def _sync_department_master(conn: Any) -> None:
     """既存DBにDEPARTMENT_MASTERの未登録分を追加する（DEPARTMENT_MASTER追加時のマイグレーション用）。"""
     cur = conn.cursor()
-    cur.execute("SELECT name FROM departments")
+    _execute(cur, "SELECT name FROM departments")
     existing = {row.name for row in cur.fetchall()}
     for name in DEPARTMENT_MASTER:
         if name not in existing:
-            cur.execute("INSERT INTO departments (name) VALUES (?)", name)
+            _execute(cur, "INSERT INTO departments (name) VALUES (?)", name)
 
 
 def ensure_database() -> None:
+    if postgres_enabled():
+        conn = connect_postgres()
+        try:
+            conn.execute("SELECT 1 FROM departments LIMIT 0")
+        finally:
+            conn.close()
+        return
+    pyodbc = _load_pyodbc()
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if DB_PATH.exists():
         with pyodbc.connect(_connection_string(DB_PATH), autocommit=True) as conn:
@@ -107,8 +169,11 @@ def ensure_database() -> None:
             pythoncom.CoUninitialize()
 
 
-def get_connection() -> pyodbc.Connection:
+def get_connection() -> Any:
+    if postgres_enabled():
+        return connect_postgres()
     ensure_database()
+    pyodbc = _load_pyodbc()
     try:
         return pyodbc.connect(_connection_string(DB_PATH), autocommit=True)
     except pyodbc.Error as exc:
@@ -119,7 +184,14 @@ def get_connection() -> pyodbc.Connection:
 
 
 @contextmanager
-def database_connection() -> Iterator[pyodbc.Connection]:
+def database_connection() -> Iterator[Any]:
+    if postgres_enabled():
+        conn = get_connection()
+        try:
+            yield conn
+        finally:
+            conn.close()
+        return
     with _db_access_lock:
         conn = get_connection()
         try:
@@ -134,7 +206,7 @@ _DEPARTMENT_SORT_LAST = ("実験部", "その他")
 def list_departments() -> list[dict[str, Any]]:
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT id, name FROM departments")
+        _execute(cur, "SELECT id, name FROM departments")
         rows = [{"id": row.id, "name": row.name} for row in cur.fetchall()]
     # 「実験部」「その他」はアルファベット順に関わらず末尾に固定表示する。
     def sort_key(row: dict[str, Any]) -> tuple[int, str]:
@@ -149,7 +221,8 @@ def list_departments() -> list[dict[str, Any]]:
 def list_users() -> list[dict[str, Any]]:
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute(
+        _execute(
+            cur,
             "SELECT u.id, d.name AS department_name, u.user_name, u.system_id, u.created_at "
             "FROM users AS u INNER JOIN departments AS d ON u.department_id = d.id "
             "ORDER BY u.id DESC"
@@ -175,19 +248,20 @@ def add_user(department_id: int, user_name: str, system_id: str) -> dict[str, An
         raise ValueError("情報システムIDを入力してください。")
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT id, name FROM departments WHERE id = ?", department_id)
+        _execute(cur, "SELECT id, name FROM departments WHERE id = ?", department_id)
         department = cur.fetchone()
         if department is None:
             raise ValueError("選択された所属課が見つかりません。")
-        cur.execute("SELECT id FROM users WHERE system_id = ?", system_id)
+        _execute(cur, "SELECT id FROM users WHERE system_id = ?", system_id)
         if cur.fetchone() is not None:
             raise ValueError("この情報システムIDは既に登録されています。")
-        cur.execute(
+        _execute(
+            cur,
             "INSERT INTO users (department_id, user_name, system_id, created_at) VALUES (?, ?, ?, ?)",
             department_id,
             user_name,
             system_id,
-            datetime.now(),
+            _current_time(),
         )
     return {
         "department_id": department_id,
@@ -208,14 +282,15 @@ def update_user(system_id: str, department_id: int, user_name: str) -> dict[str,
         raise ValueError("利用者名を入力してください。")
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT id, name FROM departments WHERE id = ?", department_id)
+        _execute(cur, "SELECT id, name FROM departments WHERE id = ?", department_id)
         department = cur.fetchone()
         if department is None:
             raise ValueError("選択された所属課が見つかりません。")
-        cur.execute("SELECT id FROM users WHERE system_id = ?", system_id)
+        _execute(cur, "SELECT id FROM users WHERE system_id = ?", system_id)
         if cur.fetchone() is None:
             raise ValueError("利用者情報が見つかりません。")
-        cur.execute(
+        _execute(
+            cur,
             "UPDATE users SET department_id = ?, user_name = ? WHERE system_id = ?",
             department_id,
             user_name,
@@ -235,7 +310,8 @@ def find_user_by_system_id(system_id: str) -> dict[str, Any] | None:
         return None
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute(
+        _execute(
+            cur,
             "SELECT u.id, u.department_id, d.name AS department_name, u.user_name, u.system_id "
             "FROM users AS u INNER JOIN departments AS d ON u.department_id = d.id "
             "WHERE u.system_id = ?",
@@ -254,11 +330,12 @@ def record_usage(system_id: str) -> dict[str, Any]:
         if user is None:
             raise ValueError("情報システムIDが見つかりません。設定画面から利用者登録を行ってください。")
         cur = conn.cursor()
-        cur.execute(
+        _execute(
+            cur,
             "INSERT INTO usage_log (user_id, department_id, created_at) VALUES (?, ?, ?)",
             user["id"],
             user["department_id"],
-            datetime.now(),
+            _current_time(),
         )
     return user
 
@@ -266,7 +343,8 @@ def record_usage(system_id: str) -> dict[str, Any]:
 def usage_summary() -> list[dict[str, Any]]:
     with database_connection() as conn:
         cur = conn.cursor()
-        cur.execute(
+        _execute(
+            cur,
             "SELECT d.id, d.name AS department_name, "
             "(SELECT COUNT(*) FROM users AS u WHERE u.department_id = d.id) AS user_count, "
             "(SELECT COUNT(*) FROM usage_log AS g WHERE g.department_id = d.id) AS usage_count, "

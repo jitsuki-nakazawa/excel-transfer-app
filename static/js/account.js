@@ -2,6 +2,7 @@
 import { byId, apiFetch } from "./state.js";
 
 let authenticatedSystemId = null;
+let readySystemId = null;
 localStorage.removeItem("report-transfer-signed-in-system-id");
 
 export async function loadDepartments() {
@@ -111,13 +112,18 @@ export async function refreshUsageSummary() {
 }
 
 export function applySignedInUser(user) {
+    const changed = readySystemId !== user.system_id;
+    readySystemId = user.system_id;
+    authenticatedSystemId = user.system_id;
     byId("signedInUserLabel").textContent = `サインイン中：${user.user_name}（${user.department_name}）`;
     byId("signOutButton").classList.remove("hidden");
     byId("signInModal").classList.add("hidden");
+    if (changed) document.dispatchEvent(new Event("user-ready"));
 }
 
 export function clearSignedInUser() {
     authenticatedSystemId = null;
+    readySystemId = null;
     byId("registerSystemId").value = "";
     byId("signInPassword").value = "";
     byId("signedInUserLabel").textContent = "";
@@ -126,20 +132,21 @@ export function clearSignedInUser() {
     byId("usageModal").classList.add("hidden");
     renderMyUser(null);
     byId("signInModal").classList.remove("hidden");
+    document.dispatchEvent(new Event("user-cleared"));
 }
 
 function applySession(body) {
-    authenticatedSystemId = body.system_id;
-    if (!authenticatedSystemId) {
+    if (!body.system_id) {
         clearSignedInUser();
         return;
     }
-    byId("registerSystemId").value = authenticatedSystemId;
+    byId("registerSystemId").value = body.system_id;
     byId("signOutButton").classList.remove("hidden");
     byId("signInModal").classList.add("hidden");
     if (body.user) {
         applySignedInUser(body.user);
     } else {
+        authenticatedSystemId = body.system_id;
         byId("signedInUserLabel").textContent = `AD認証済み：${authenticatedSystemId}（利用者登録が必要です）`;
         byId("openSettings").click();
     }

@@ -29,6 +29,12 @@ cd "C:\Users\AB78698\Desktop\copilot検証\flask_app\AI活用WGアイテム\取�
 
 出力先を変えたい場合は `-Destination "D:\移行用フォルダ"` を指定します。
 
+テンプレート・抽出定義・AI回答・URL設定のサーバー保存DB `data\saved_items.sqlite3` も
+既定ではZIPから除外します。引き継ぐ場合はアプリを停止してから `-IncludeSavedItems` を指定してください。
+利用者・実績も引き継ぐ場合は `-IncludeUsageData` も指定します。移行先では同じADのIDでアクセスします。
+バックアップや移行ZIPには利用者の保存内容が含まれるため、保管・配布先のアクセス権を制限してください。
+以前のブラウザ保存内容は移行しません。
+
 ## 手順2: ZIPを移行先PCへコピーする
 
 作成されたZIPファイルを、USBメモリや社内共有フォルダ経由で移行先PCへコピーします。
@@ -77,6 +83,77 @@ Get-NetFirewallRule -DisplayName "Excel Transfer Temporary HTTP Test" -ErrorActi
 ```
 
 ## 社内LAN向けHTTPS公開（検証用の自己署名証明書）
+
+### Excel転記ツールの旧URLを新しいトップへ転送する
+
+旧URL `http://10.168.122.60:5101/` をIISの専用サイト `Legacy-ExcelTransfer` で受け付け、
+全パスを `http://10.168.122.60/excel-transfer/` へ302転送します。
+パス・クエリは引き継ぎません。古い画面のPOSTの再送や転記処理の継続は行わず、新画面で操作し直します。
+
+1. 新URLが動作し、AppMonitorの監視ポートが15101になっていることを確認します。
+2. 旧5101番のPythonプロセスを、起動元のコンソール等で停止します。新15101番のプロセスは停止しません。
+3. 管理者PowerShellで `deploy\configure_legacy_redirect.ps1` を実行します。
+   バックアップ後に専用プール・サイトを作成します。既存サイトは変更しません。
+   ポート使用中・同名サイト等がある場合は変更せず停止します。
+4. サイトの物理パスは `deploy\iis\legacy` です。専用実行ID `IIS AppPool\Legacy-ExcelTransfer` に
+   当該フォルダへの読み取り権限が必要です。ソース・DBのフォルダ全体は公開しません。
+   作成スクリプトは当該フォルダだけに専用プールの読み取り・実行権限を設定します。
+   以前のスクリプトで作成済みの場合、500.19 / 0x80070005 はこの権限不足を示します。
+   管理者PowerShellで以下を実行します（サイト作成スクリプトの再実行は不要）。
+
+   ```powershell
+   icacls.exe "C:\Users\tadsysp997\Documents\ai-app\取組1_Excel転記\deploy\iis\legacy" /grant "IIS AppPool\Legacy-ExcelTransfer:(OI)(CI)(RX)"
+   ```
+5. 旧URLを開いて新トップへ移動することを確認してください。`/anything?test=1` でも
+   `Location: http://10.168.122.60/excel-transfer/` になることを確認します。
+   旧URL用5101番はIISが使用するため、旧バッチでPythonを再起動しないでください。
+6. 別PCからの転送も確認します。必要な場合のみ、管理者が承認済みの接続元に限定して
+   IISの5101番への受信を許可します。転送だけでADパスワードやデータを扱う設定ではありません。
+
+実際のIIS設定への適用は管理者実行が必要です。このスクリプトを用意しただけでは転送は有効になりません。
+
+### 既存IISサイトの配下でHTTP検証
+
+公開先 `http://10.168.122.60/excel-transfer/`、内部待受け `127.0.0.1:15101` の構成です。
+HTTP検証用で、実アカウント・実データは使用しません。
+専用HTTPSサイト用の `deploy\iis\web.config` で既存サイトの設定を上書きしないでください。
+
+1. 管理者のPowerShellで、サイト名・バインド・物理パスを調べます。
+
+   ```powershell
+   Import-Module WebAdministration
+   Get-Website | Select-Object Name, PhysicalPath, Bindings
+   ```
+
+2. `10.168.122.60` のHTTP 80番を受けている既存サイトをIISマネージャーで特定し、
+   そのサイトの物理パス直下の `web.config` を安全な別フォルダへバックアップしてください。
+   他サイト用やリポジトリ内の雛形ではなく、実際に使われている設定を編集します。
+   `Default Web Site` が対象と確認できた場合は、管理者PowerShellで
+   `deploy\configure_iis_http_test.ps1` を実行すると、IIS構成と既存のサイト直下の
+   `web.config` をバックアップしてから、次項の2ルールを先頭へ追加できます。
+   ARRのプロキシが無効、または同名ルールが既にある場合は変更せず停止します。
+   このスクリプトを使った場合、次項の手動追加は不要です。
+3. その `web.config` の `configuration/system.webServer/rewrite/rules` の
+   **先頭**へ、`deploy\iis\shared-http-rules.xml` 内の2つの `rule` 要素を追加します。
+   `rules` 自体は重複させません。既存の全パス向けリダイレクト・プロキシより前に配置します。
+   既存の予算アプリ等のルールは変更しません。
+4. サーバーのARRで `Enable proxy` が有効であることを確認します。他サイトに影響する共通設定なので、
+   既に有効なら変更不要です。このHTTP構成では転送スキームヘッダーを信頼する設定は不要です。
+5. サイトの `requestFiltering/requestLimits/maxAllowedContentLength` が `26214400` 以上であることを確認します。
+   25MB制限はアプリでも維持します。既存サイトの設定を不用意に引き下げないでください。
+6. 通常の実行アカウントで `run_iis_http_test.bat` を起動します。IIS自身はPythonを起動しません。
+   WaitressがURLプレフィックスを処理し、IISは `/excel-transfer/` を保持して転送します。
+   Cookie名は `excel_transfer_session`、この起動方法でのCookieパスは `/excel-transfer/` です。
+7. 外部PCで `http://10.168.122.60/excel-transfer/` を開き、
+   静的ファイル、サインイン、本人登録、Excel転記、利用状況、サインアウトを確認します。
+   `/excel-transfer` は末尾スラッシュ付きへリダイレクトされます。
+   予算アプリ等の既存URLも変わらず使えることを確認してください。
+8. 確認できたら従来の5101番HTTP公開プロセスをそのコンソールで停止し、
+   当該ツール用に追加した5101番の外部接続許可ルールだけを削除します。
+   15101番の外部接続許可は不要です。
+
+IISでの適用は管理者権限が必要です。権限不足で実サイトを確認できない場合、
+上記の設定適用とIIS経由の実接続確認は未完了です。
 
 公開先は `https://10.168.122.60/`、バックエンドは `http://127.0.0.1:5101/` です。
 **インターネット公開用の構成ではありません。** IPアドレスが固定であることと社内ルールを確認してください。
