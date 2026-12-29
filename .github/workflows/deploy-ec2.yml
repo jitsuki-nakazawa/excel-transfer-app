@@ -51,20 +51,25 @@ jobs:
           COMMAND_ID: ${{ steps.send-command.outputs.command_id }}
         run: |
           set -euo pipefail
-          aws ssm wait command-executed \
-            --region "$AWS_REGION" \
-            --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID"
-          result=$(
-            aws ssm get-command-invocation \
-            --region "$AWS_REGION" \
-            --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID" \
-            --query '{Status:Status,StatusDetails:StatusDetails,Output:StandardOutputContent,Error:StandardErrorContent}' \
-            --output json
-          )
-          echo "$result"
-          status=$(jq -r '.Status' <<< "$result")
-          if [ "$status" != "Success" ]; then
-            exit 1
-          fi
+          for attempt in $(seq 1 60); do
+            result=$(
+              aws ssm get-command-invocation \
+                --region "$AWS_REGION" \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --query '{Status:Status,StatusDetails:StatusDetails,Output:StandardOutputContent,Error:StandardErrorContent}' \
+                --output json
+            )
+            status=$(jq -r '.Status' <<< "$result")
+            if [[ "$status" == "Success" || "$status" == "Failed" || "$status" == "Cancelled" || "$status" == "TimedOut" ]]; then
+              echo "$result"
+              if [[ "$status" != "Success" ]]; then
+                exit 1
+              fi
+              exit 0
+            fi
+            echo "Attempt $attempt: $status"
+            sleep 5
+          done
+          echo "Deployment timed out waiting for SSM command."
+          exit 1
