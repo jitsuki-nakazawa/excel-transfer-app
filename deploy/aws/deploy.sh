@@ -21,5 +21,13 @@ fi
 sudo systemctl restart excel-transfer
 sudo systemctl is-active --quiet excel-transfer
 
-curl --fail --silent --show-error --head --max-time 10 \
-  http://127.0.0.1:5102/ >/dev/null
+for attempt in $(seq 1 20); do
+  if curl --fail --silent --show-error --head --max-time 2 \
+    http://127.0.0.1:5102/ >/dev/null; then
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "Excel transfer application did not become healthy." >&2
+exit 1
